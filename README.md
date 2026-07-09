@@ -273,6 +273,32 @@ Native files:
 
 ---
 
+## Local files, audio retention & PDF export
+
+Audio and generated files are managed **on-device**, independent of the backend:
+
+- **Local audio** — every recording is kept on the device and linked to its
+  meeting. Android uses app-private storage (`getExternalFilesDir/recordings`,
+  mapped to Capacitor `Directory.External` — **no storage permission**); the web
+  build persists the blob in IndexedDB. Open it from the meeting detail screen
+  (**Abrir áudio**).
+- **Retention setting** (Settings screen) — after a transcription completes
+  successfully you can **Manter áudio no dispositivo** (default) or **Excluir
+  áudio após transcrição**. Deletion happens **only** once transcription + ata
+  are generated and saved; it never runs on failure and never removes the text.
+  When audio is gone the detail screen shows *"Áudio excluído após transcrição."*
+- **PDF export** (meeting detail) — **Ata PDF** (app name, title, date/time, AI
+  summary, main points, action items, full transcription) and **Transcrição PDF**
+  (app name, title, date/time, transcription only). Generated client-side with
+  bundled jsPDF (offline-capable). On Android the PDF is written to app cache and
+  opened via the native share/save sheet (`@capacitor/share`); on web it downloads.
+
+Frontend code: `src/storage/localFiles.js` (device audio + retention),
+`src/export/pdf.js` (PDF build + share/save). Backend/API and the native
+recording service are unchanged.
+
+---
+
 ## Android package name (identifier)
 
 The user-facing name is **Dote-anote** everywhere. The internal Android package /

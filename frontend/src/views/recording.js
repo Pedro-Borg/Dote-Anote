@@ -3,6 +3,8 @@ import { topBar, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import { startRecording, stopRecording, getRecordingBlob } from '../recorder/index.js';
 import { createMeeting, uploadAudio, processMeeting } from '../api.js';
+import { isNative } from '../config.js';
+import { saveAudioRef } from '../storage/localFiles.js';
 
 export async function render(root) {
   const defaultTitle = `Reunião ${new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
@@ -97,10 +99,28 @@ export async function render(root) {
     try {
       const stopResult = await stopRecording();
       showOverlay('Enviando áudio...');
-      const { blob, filename } = await getRecordingBlob(stopResult);
+      const { blob, filename, mimeType } = await getRecordingBlob(stopResult);
 
       const title = root.querySelector('#title').value.trim() || 'Reunião sem título';
       const meeting = await createMeeting(title);
+
+      // Keep a device-local copy linked to this meeting so the user controls it
+      // (open / keep / delete). Non-fatal if it fails — upload still proceeds.
+      try {
+        if (isNative) {
+          await saveAudioRef(meeting.id, {
+            native: true,
+            path: stopResult.path,
+            uri: stopResult.uri,
+            mimeType: stopResult.mimeType,
+            filename: stopResult.filename,
+            durationMs: stopResult.durationMs,
+          });
+        } else {
+          await saveAudioRef(meeting.id, { native: false, blob, mimeType, filename });
+        }
+      } catch (_) { /* local persistence is best-effort */ }
+
       await uploadAudio(meeting.id, blob, filename);
 
       overlayText.textContent = 'Processando com IA...';

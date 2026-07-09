@@ -5,11 +5,13 @@ import {
   getApiBase, getDefaultApiBase, getBackendUrlOverride, setBackendUrl, platform,
 } from '../config.js';
 import { checkHealth } from '../api.js';
+import { getRetention, setRetention, RETENTION_KEEP, RETENTION_DELETE } from '../storage/localFiles.js';
 
 export async function render(root) {
   const current = getApiBase();
   const override = getBackendUrlOverride();
   const fallback = getDefaultApiBase();
+  const current_retention = getRetention();
 
   root.innerHTML = `
     ${topBar()}
@@ -52,6 +54,28 @@ export async function render(root) {
         <p id="msg" class="text-label-sm font-label-sm hidden"></p>
       </div>
 
+      <div class="vader-card rounded-xl p-6 mt-6 space-y-4">
+        <div>
+          <h4 class="text-label-sm text-primary uppercase font-bold tracking-widest">Áudio após transcrição</h4>
+          <p class="text-on-surface-variant text-label-sm font-label-sm mt-1">O que fazer com o áudio no dispositivo depois que a transcrição é concluída com sucesso.</p>
+        </div>
+        <label class="flex items-start gap-3 cursor-pointer">
+          <input type="radio" name="retention" value="${RETENTION_KEEP}" class="mt-1 accent-[#ff0000]" ${current_retention === RETENTION_KEEP ? 'checked' : ''} />
+          <span>
+            <span class="text-on-surface font-body-md">Manter áudio no dispositivo</span>
+            <span class="block text-on-secondary-container text-label-sm font-label-sm">Padrão — nada é apagado.</span>
+          </span>
+        </label>
+        <label class="flex items-start gap-3 cursor-pointer">
+          <input type="radio" name="retention" value="${RETENTION_DELETE}" class="mt-1 accent-[#ff0000]" ${current_retention === RETENTION_DELETE ? 'checked' : ''} />
+          <span>
+            <span class="text-on-surface font-body-md">Excluir áudio após transcrição</span>
+            <span class="block text-on-secondary-container text-label-sm font-label-sm">Remove o áudio só depois que transcrição e ata forem gerados e salvos. Transcrição e ata são mantidas.</span>
+          </span>
+        </label>
+        <p id="retention-msg" class="text-label-sm font-label-sm text-primary hidden"></p>
+      </div>
+
       <div class="vader-card rounded-xl p-5 mt-6">
         <h4 class="text-label-sm text-primary uppercase font-bold tracking-widest mb-2">Dicas</h4>
         <ul class="text-on-surface-variant text-body-md space-y-1 list-disc pl-5">
@@ -75,6 +99,17 @@ export async function render(root) {
   };
 
   root.querySelector('#back').addEventListener('click', () => navigate('#/'));
+
+  const retMsg = root.querySelector('#retention-msg');
+  root.querySelectorAll('input[name="retention"]').forEach((radio) => {
+    radio.addEventListener('change', (e) => {
+      const val = setRetention(e.target.value);
+      retMsg.textContent = val === RETENTION_DELETE
+        ? 'Salvo: o áudio será excluído após a transcrição.'
+        : 'Salvo: o áudio será mantido no dispositivo.';
+      retMsg.classList.remove('hidden');
+    });
+  });
 
   root.querySelector('#save').addEventListener('click', () => {
     const val = setBackendUrl(root.querySelector('#url').value);

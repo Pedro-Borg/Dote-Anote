@@ -3,6 +3,11 @@
 import { getMeeting } from '../api.js';
 import { topBar, bottomNav, statusLabel, fmtDate, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
+import {
+  audioAvailable, audioDeleted, getPlayableSrc, deleteAudio,
+  getRetention, RETENTION_DELETE,
+} from '../storage/localFiles.js';
+import { buildAtaPdf, buildTranscriptionPdf, savePdf } from '../export/pdf.js';
 
 const IN_PROGRESS = new Set(['created', 'recording', 'audio_uploaded', 'processing']);
 
@@ -114,13 +119,64 @@ function minutesText(m) {
   return L.join('\n');
 }
 
+function actionBtn(id, icon, label, disabled = false) {
+  return `<button id="${id}" ${disabled ? 'disabled' : ''} class="flex items-center gap-2 px-4 py-2 rounded-lg border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary transition-colors font-label-sm uppercase tracking-widest disabled:opacity-40 disabled:pointer-events-none">
+    <span class="material-symbols-outlined text-[18px]">${icon}</span> ${label}
+  </button>`;
+}
+
+/** Toolbar: audio open/delete + PDF exports. Depends on completion + local audio state. */
+function actionsHtml(hasData, aAvail, aDeleted) {
+  let audioBlock = '';
+  if (aAvail) {
+    audioBlock = actionBtn('open-audio', 'play_circle', 'Abrir áudio')
+      + actionBtn('del-audio', 'delete', 'Excluir áudio');
+  } else if (aDeleted) {
+    audioBlock = `<span class="flex items-center gap-2 text-on-secondary-container font-label-sm uppercase tracking-widest">
+      <span class="material-symbols-outlined text-[18px]">music_off</span> Áudio excluído após transcrição.
+    </span>`;
+  }
+  const pdfBlock = hasData
+    ? actionBtn('pdf-ata', 'picture_as_pdf', 'Ata PDF') + actionBtn('pdf-trans', 'description', 'Transcrição PDF')
+    : '';
+  if (!audioBlock && !pdfBlock) return '';
+  return `
+    <section class="vader-card rounded-xl p-4 mb-6">
+      <div class="flex flex-wrap gap-3 items-center">${audioBlock}${pdfBlock}</div>
+      <div id="audio-player" class="mt-4 hidden"></div>
+      <p id="action-msg" class="text-label-sm font-label-sm mt-3 hidden"></p>
+    </section>`;
+}
+
 export async function render(root, params) {
   const meetingId = params[0];
   let alive = true;
+  let autoDeleteChecked = false;
+
+  /**
+   * Delete device audio only after a fully successful transcription, when the
+   * user chose "delete after transcription". Safety: never on failure, never
+   * before transcription + minutes exist, and it never touches the text.
+   */
+  const maybeAutoDeleteAudio = async (m) => {
+    if (autoDeleteChecked || m.status !== 'completed') return false;
+    autoDeleteChecked = true;
+    const hasTranscript = (m.transcription || []).length > 0;
+    const hasMinutes = !!m.minutes;
+    if (getRetention() === RETENTION_DELETE && hasTranscript && hasMinutes && audioAvailable(meetingId)) {
+      try {
+        await deleteAudio(meetingId);
+        return true;
+      } catch (_) { /* keep audio if deletion failed */ }
+    }
+    return false;
+  };
 
   const paint = (m) => {
     if (!alive) return;
     const hasData = m.status === 'completed';
+    const aAvail = audioAvailable(meetingId);
+    const aDeleted = audioDeleted(meetingId);
     root.innerHTML = `
       ${topBar()}
       <main class="max-w-3xl mx-auto px-container-padding pb-40">
@@ -142,6 +198,8 @@ export async function render(root, params) {
           <button data-tab="transcription" class="tab px-6 py-3 text-label-sm font-bold text-primary border-b-2 border-primary uppercase tracking-widest">Transcrição</button>
           <button data-tab="summary" class="tab px-6 py-3 text-label-sm font-normal text-on-secondary-container hover:text-white uppercase tracking-widest">Ata</button>
         </nav>
+
+        ${actionsHtml(hasData, aAvail, aDeleted)}
 
         <div class="flex justify-end mb-4">
           <button id="copy" class="flex items-center gap-2 px-4 py-2 rounded-lg border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary transition-colors font-label-sm uppercase tracking-widest ${hasData ? '' : 'hidden'}">
@@ -195,6 +253,59 @@ export async function render(root, params) {
         copyLabel.textContent = 'Falha ao copiar';
       }
     });
+
+    // --- audio + PDF actions ---
+    const actionMsg = root.querySelector('#action-msg');
+    const showActionMsg = (text, ok = true) => {
+      if (!actionMsg) return;
+      actionMsg.textContent = text;
+      actionMsg.className = `text-label-sm font-label-sm mt-3 ${ok ? 'text-primary' : 'text-error'}`;
+    };
+
+    root.querySelector('#open-audio')?.addEventListener('click', async () => {
+      const holder = root.querySelector('#audio-player');
+      try {
+        const src = await getPlayableSrc(meetingId);
+        if (!src) { showActionMsg('Áudio indisponível.', false); return; }
+        holder.innerHTML = `<audio controls autoplay src="${esc(src)}" class="w-full"></audio>`;
+        holder.classList.remove('hidden');
+      } catch (e) {
+        showActionMsg(`Falha ao abrir áudio: ${e.message}`, false);
+      }
+    });
+
+    root.querySelector('#del-audio')?.addEventListener('click', async () => {
+      const ok = window.confirm('Excluir o áudio deste dispositivo? A transcrição e a ata serão mantidas. Esta ação não pode ser desfeita.');
+      if (!ok) return;
+      try {
+        await deleteAudio(meetingId);
+        paint(m); // reflect the "audio excluído" state
+      } catch (e) {
+        showActionMsg(`Falha ao excluir áudio: ${e.message}`, false);
+      }
+    });
+
+    root.querySelector('#pdf-ata')?.addEventListener('click', async () => {
+      try {
+        showActionMsg('Gerando Ata PDF...');
+        const { doc, filename } = buildAtaPdf(m);
+        await savePdf(doc, filename);
+        showActionMsg('Ata PDF gerada.');
+      } catch (e) {
+        showActionMsg(`Falha ao gerar PDF: ${e.message}`, false);
+      }
+    });
+
+    root.querySelector('#pdf-trans')?.addEventListener('click', async () => {
+      try {
+        showActionMsg('Gerando Transcrição PDF...');
+        const { doc, filename } = buildTranscriptionPdf(m);
+        await savePdf(doc, filename);
+        showActionMsg('Transcrição PDF gerada.');
+      } catch (e) {
+        showActionMsg(`Falha ao gerar PDF: ${e.message}`, false);
+      }
+    });
   };
 
   // initial load + poll while in progress
@@ -207,6 +318,7 @@ export async function render(root, params) {
     return () => { alive = false; };
   }
   paint(meeting);
+  if (await maybeAutoDeleteAudio(meeting)) paint(meeting);
 
   if (IN_PROGRESS.has(meeting.status)) {
     (async () => {
@@ -216,6 +328,7 @@ export async function render(root, params) {
         try {
           meeting = await getMeeting(meetingId);
           paint(meeting);
+          if (await maybeAutoDeleteAudio(meeting)) paint(meeting);
         } catch (_) { /* keep polling */ }
       }
     })();
