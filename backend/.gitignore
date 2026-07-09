@@ -1,0 +1,17 @@
+# Environment / secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Local data (uploaded audio + generated results + sqlite db)
+storage/audio/*
+storage/results/*
+!storage/audio/.gitkeep
+!storage/results/.gitkeep
+*.db
+*.sqlite3
