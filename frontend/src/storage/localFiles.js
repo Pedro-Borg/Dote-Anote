@@ -66,6 +66,20 @@ export function getAudioMeta(meetingId) {
   return readAll()[meetingId] || null;
 }
 
+/** Aggregate device-audio stats for the dashboard. */
+export function audioStats() {
+  const map = readAll();
+  let retainedCount = 0;
+  let totalBytes = 0;
+  Object.values(map).forEach((m) => {
+    if (m && !m.deleted) {
+      retainedCount += 1;
+      if (typeof m.size === 'number') totalBytes += m.size;
+    }
+  });
+  return { retainedCount, totalBytes };
+}
+
 function patchMeta(meetingId, patch) {
   const map = readAll();
   map[meetingId] = { ...(map[meetingId] || {}), ...patch };
@@ -129,6 +143,17 @@ export async function getPlayableSrc(meetingId) {
   }
   const blob = await idbGet(meetingId);
   return blob ? URL.createObjectURL(blob) : null;
+}
+
+/**
+ * Get the audio blob for transcription retry (web only).
+ * Returns the Blob or null if unavailable / not web.
+ */
+export async function getAudioBlob(meetingId) {
+  const m = getAudioMeta(meetingId);
+  if (!m || m.deleted) return null;
+  if (m.native) return null; // native uses file path, not blob
+  return await idbGet(meetingId);
 }
 
 /**

@@ -85,6 +85,20 @@ class MeetingCreate(BaseModel):
     title: str = Field(default="Reunião sem título", max_length=255)
 
 
+class ProviderSettingsIn(BaseModel):
+    """Per-request transcription provider config sent by the device.
+
+    All fields optional; when absent the backend falls back to its Gemini .env
+    configuration (original behaviour). The api_key is never logged or persisted.
+    """
+    provider: Optional[str] = None  # gemini | openai | claude | openrouter | custom
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+    temperature: Optional[float] = None  # 0.0 - 2.0
+    language: Optional[str] = None  # auto | pt | en | es
+
+
 class TranscriptionSegment(BaseModel):
     speaker: str = "Pessoa 1"
     start: str = "00:00:00"

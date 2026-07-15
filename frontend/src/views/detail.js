@@ -1,13 +1,19 @@
 /** Meeting detail — transcription + minutes tabs, live status polling, copy actions.
  *  Reuses markup from the "Detalhes da Transcrição" and "Resumo da IA" mockups. */
-import { getMeeting } from '../api.js';
+import { getMeeting, updateMeeting } from '../api.js';
 import { topBar, bottomNav, statusLabel, fmtDate, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import {
   audioAvailable, audioDeleted, getPlayableSrc, deleteAudio,
-  getRetention, RETENTION_DELETE,
+  getRetention, RETENTION_DELETE, getAudioBlob, getAudioMeta,
 } from '../storage/localFiles.js';
-import { buildAtaPdf, buildTranscriptionPdf, savePdf } from '../export/pdf.js';
+import { exportMeeting, EXPORT_FORMATS } from '../export/index.js';
+import {
+  getMeetingMeta, setTags, setFolder, listFolders, addFolder,
+  allKnownTags, fmtDuration,
+} from '../storage/meetingMeta.js';
+import { transcribe, generateMinutes } from '../ai/localAI.js';
+import { getProviderSettings } from '../storage/providerSettings.js';
 
 const IN_PROGRESS = new Set(['created', 'recording', 'audio_uploaded', 'processing']);
 
@@ -88,7 +94,7 @@ function minutesHtml(min) {
 
 function statusBanner(m) {
   if (m.status === 'failed') {
-    return `<div class="mb-6 p-4 rounded-xl border border-error/50 bg-error-container/20"><div class="flex items-center gap-2 text-error"><span class="material-symbols-outlined">error</span><span class="font-label-sm uppercase tracking-widest">Falha no processamento</span></div><p class="text-on-surface-variant text-body-md mt-2">${esc(m.error || 'Erro desconhecido.')}</p></div>`;
+    return `<div class="mb-6 p-4 rounded-xl border border-error/50 bg-error-container/20"><div class="flex items-center gap-2 text-error"><span class="material-symbols-outlined">error</span><span class="font-label-sm uppercase tracking-widest">Falha no processamento</span></div><p class="text-on-surface-variant text-body-md mt-2">${esc(m.error || 'Erro desconhecido.')}</p><button id="retry-btn" class="mt-3 flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-black font-label-sm uppercase tracking-widest hover:bg-primary/80"><span class="material-symbols-outlined text-[18px]">refresh</span> Tentar Novamente</button></div>`;
   }
   if (IN_PROGRESS.has(m.status)) {
     return `<div class="mb-6 p-4 rounded-xl border border-surface-container-highest bg-surface-container-low flex items-center gap-3"><span class="material-symbols-outlined text-primary animate-spin">progress_activity</span><span class="font-label-sm text-on-surface uppercase tracking-widest">${esc(statusLabel(m.status))}...</span></div>`;
@@ -125,7 +131,7 @@ function actionBtn(id, icon, label, disabled = false) {
   </button>`;
 }
 
-/** Toolbar: audio open/delete + PDF exports. Depends on completion + local audio state. */
+/** Toolbar: audio open/delete + export (PDF/DOCX/MD/TXT with Android share). */
 function actionsHtml(hasData, aAvail, aDeleted) {
   let audioBlock = '';
   if (aAvail) {
@@ -136,15 +142,83 @@ function actionsHtml(hasData, aAvail, aDeleted) {
       <span class="material-symbols-outlined text-[18px]">music_off</span> Áudio excluído após transcrição.
     </span>`;
   }
-  const pdfBlock = hasData
-    ? actionBtn('pdf-ata', 'picture_as_pdf', 'Ata PDF') + actionBtn('pdf-trans', 'description', 'Transcrição PDF')
+  const exportBlock = hasData
+    ? EXPORT_FORMATS.map((f) => `<button data-export="${f.id}" class="flex items-center gap-2 px-4 py-2 rounded-lg border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary transition-colors font-label-sm uppercase tracking-widest">
+        <span class="material-symbols-outlined text-[18px]">${f.icon}</span> ${f.label}
+      </button>`).join('')
     : '';
-  if (!audioBlock && !pdfBlock) return '';
+  if (!audioBlock && !exportBlock) return '';
   return `
     <section class="vader-card rounded-xl p-4 mb-6">
-      <div class="flex flex-wrap gap-3 items-center">${audioBlock}${pdfBlock}</div>
+      <div class="flex flex-wrap gap-3 items-center">${audioBlock}</div>
+      ${exportBlock ? `<div class="mt-3"><p class="text-label-sm text-on-secondary-container uppercase tracking-widest mb-2">Exportar / Compartilhar</p><div class="flex flex-wrap gap-3">${exportBlock}</div></div>` : ''}
       <div id="audio-player" class="mt-4 hidden"></div>
       <p id="action-msg" class="text-label-sm font-label-sm mt-3 hidden"></p>
+    </section>`;
+}
+
+/** "Processed with" metadata footer (client-side per-meeting meta). */
+function metaFooterHtml(meetingId, m) {
+  const meta = getMeetingMeta(meetingId);
+  const row = (label, value) => `
+    <div>
+      <div class="text-label-sm text-on-secondary-container uppercase tracking-widest">${esc(label)}</div>
+      <div class="text-body-md text-on-surface mt-0.5">${esc(value || '—')}</div>
+    </div>`;
+  const processed = meta.processedAt || m.created_at;
+  let processedStr = '—';
+  if (processed) {
+    try {
+      processedStr = new Date(processed).toLocaleString('pt-BR', {
+        day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+      });
+    } catch (_) { processedStr = processed; }
+  }
+  return `
+    <section class="vader-card rounded-xl p-6 mt-8">
+      <h3 class="text-label-sm text-primary uppercase font-bold tracking-widest mb-4">Processado com</h3>
+      <div class="grid grid-cols-2 gap-4">
+        ${row('Provider', meta.providerLabel || 'Google Gemini')}
+        ${row('Model', meta.model || '—')}
+        ${row('Idioma', meta.language || 'Automático')}
+        ${row('Duração', fmtDuration(meta.durationMs))}
+        ${row('Processado', processedStr)}
+      </div>
+    </section>`;
+}
+
+/** Tags + folder organization editor (auto-saves). */
+function orgHtml(meetingId) {
+  const meta = getMeetingMeta(meetingId);
+  const tags = allKnownTags();
+  const folders = listFolders();
+  const tagChips = tags.map((t) => {
+    const on = meta.tags.includes(t);
+    return `<button data-tag="${esc(t)}" class="tag-chip px-3 py-1 rounded-full text-label-sm border ${on ? 'bg-primary/20 text-primary border-primary' : 'text-on-surface-variant border-surface-container-highest hover:border-primary'}">${esc(t)}</button>`;
+  }).join('');
+  const folderOpts = ['<option value="">— sem pasta —</option>']
+    .concat(folders.map((f) => `<option value="${esc(f)}" ${meta.folder === f ? 'selected' : ''}>${esc(f)}</option>`))
+    .join('');
+  return `
+    <section class="vader-card rounded-xl p-6 mt-6">
+      <h3 class="text-label-sm text-primary uppercase font-bold tracking-widest mb-3">Organização</h3>
+      <div class="mb-4">
+        <label class="text-label-sm text-on-secondary-container uppercase tracking-widest">Tags</label>
+        <div id="tag-chips" class="flex flex-wrap gap-2 mt-2">${tagChips}</div>
+        <div class="flex gap-2 mt-3">
+          <input id="new-tag" type="text" placeholder="Nova tag" class="flex-1 bg-black border border-outline-variant rounded-lg py-2 px-3 outline-none text-on-surface text-body-md focus:border-primary" />
+          <button id="add-tag" class="px-3 rounded-lg border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary"><span class="material-symbols-outlined text-[20px]">add</span></button>
+        </div>
+      </div>
+      <div>
+        <label class="text-label-sm text-on-secondary-container uppercase tracking-widest">Pasta</label>
+        <div class="flex gap-2 mt-2">
+          <select id="folder-sel" class="flex-1 bg-black border border-outline-variant rounded-lg py-2 px-3 outline-none text-on-surface text-body-md focus:border-primary">${folderOpts}</select>
+          <input id="new-folder" type="text" placeholder="Nova pasta" class="flex-1 bg-black border border-outline-variant rounded-lg py-2 px-3 outline-none text-on-surface text-body-md focus:border-primary" />
+          <button id="add-folder" class="px-3 rounded-lg border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary"><span class="material-symbols-outlined text-[20px]">create_new_folder</span></button>
+        </div>
+      </div>
+      <p id="org-msg" class="text-label-sm font-label-sm text-primary mt-3 hidden">Salvo.</p>
     </section>`;
 }
 
@@ -213,6 +287,9 @@ export async function render(root, params) {
         <div id="content-summary" class="hidden">
           ${hasData ? minutesHtml(m.minutes) : '<p class="text-on-surface-variant">Aguardando processamento...</p>'}
         </div>
+
+        ${hasData ? orgHtml(meetingId) : ''}
+        ${hasData ? metaFooterHtml(meetingId, m) : ''}
       </main>
       ${bottomNav('history')}
     `;
@@ -254,6 +331,52 @@ export async function render(root, params) {
       }
     });
 
+    // --- retry transcription on failed status ---
+    const retryBtn = root.querySelector('#retry-btn');
+    retryBtn?.addEventListener('click', async () => {
+      retryBtn.disabled = true;
+      try {
+        const blob = await getAudioBlob(meetingId);
+        if (!blob) throw new Error('Áudio não está disponível neste dispositivo para tentar novamente.');
+
+        const meta = getMeetingMeta(meetingId);
+        const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
+        const currentSettings = getProviderSettings();
+
+        const providerSettings = {
+          provider: meta.provider || currentSettings.provider,
+          apiKey: currentSettings.apiKey,
+          model: meta.model || currentSettings.model || '',
+          language: meta.language || currentSettings.language || 'auto',
+          temperature: currentSettings.temperature,
+          baseUrl: currentSettings.baseUrl || '',
+        };
+
+        await updateMeeting(meetingId, { status: 'processing', error: null });
+        meeting.status = 'processing';
+        meeting.error = null;
+        paint(meeting);
+
+        const mimeType = audioMeta?.mimeType || 'audio/webm';
+        const transcription = await transcribe(blob, mimeType, providerSettings);
+        const minutes = await generateMinutes(transcription, providerSettings);
+
+        await updateMeeting(meetingId, { status: 'completed', transcription, minutes, error: null });
+        meeting.status = 'completed';
+        meeting.transcription = transcription;
+        meeting.minutes = minutes;
+        meeting.error = null;
+        paint(meeting);
+      } catch (e) {
+        try {
+          await updateMeeting(meetingId, { status: 'failed', error: e.message });
+        } catch (_) { /* noop */ }
+        meeting.status = 'failed';
+        meeting.error = e.message;
+        paint(meeting);
+      }
+    });
+
     // --- audio + PDF actions ---
     const actionMsg = root.querySelector('#action-msg');
     const showActionMsg = (text, ok = true) => {
@@ -285,26 +408,62 @@ export async function render(root, params) {
       }
     });
 
-    root.querySelector('#pdf-ata')?.addEventListener('click', async () => {
-      try {
-        showActionMsg('Gerando Ata PDF...');
-        const { doc, filename } = buildAtaPdf(m);
-        await savePdf(doc, filename);
-        showActionMsg('Ata PDF gerada.');
-      } catch (e) {
-        showActionMsg(`Falha ao gerar PDF: ${e.message}`, false);
-      }
+    root.querySelectorAll('[data-export]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fmt = btn.dataset.export;
+        try {
+          showActionMsg('Gerando arquivo...');
+          const { shared } = await exportMeeting(m, fmt);
+          showActionMsg(shared ? 'Compartilhado.' : 'Arquivo gerado / baixado.');
+        } catch (e) {
+          showActionMsg(`Falha ao exportar: ${e.message}`, false);
+        }
+      });
     });
 
-    root.querySelector('#pdf-trans')?.addEventListener('click', async () => {
-      try {
-        showActionMsg('Gerando Transcrição PDF...');
-        const { doc, filename } = buildTranscriptionPdf(m);
-        await savePdf(doc, filename);
-        showActionMsg('Transcrição PDF gerada.');
-      } catch (e) {
-        showActionMsg(`Falha ao gerar PDF: ${e.message}`, false);
-      }
+    // --- organization (tags + folder), auto-save ---
+    const orgMsg = root.querySelector('#org-msg');
+    const flashOrg = () => {
+      if (!orgMsg) return;
+      orgMsg.classList.remove('hidden');
+      clearTimeout(flashOrg._t);
+      flashOrg._t = setTimeout(() => orgMsg.classList.add('hidden'), 1200);
+    };
+    const currentTags = () => Array.from(root.querySelectorAll('.tag-chip'))
+      .filter((c) => c.classList.contains('border-primary'))
+      .map((c) => c.dataset.tag);
+
+    root.querySelectorAll('.tag-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const on = chip.classList.toggle('border-primary');
+        chip.classList.toggle('bg-primary/20', on);
+        chip.classList.toggle('text-primary', on);
+        chip.classList.toggle('text-on-surface-variant', !on);
+        setTags(meetingId, currentTags());
+        flashOrg();
+      });
+    });
+
+    root.querySelector('#add-tag')?.addEventListener('click', () => {
+      const input = root.querySelector('#new-tag');
+      const val = input.value.trim();
+      if (!val) return;
+      setTags(meetingId, [...currentTags(), val]);
+      paint(m); // re-render chips with the new tag active
+    });
+
+    root.querySelector('#folder-sel')?.addEventListener('change', (e) => {
+      setFolder(meetingId, e.target.value);
+      flashOrg();
+    });
+
+    root.querySelector('#add-folder')?.addEventListener('click', () => {
+      const input = root.querySelector('#new-folder');
+      const val = input.value.trim();
+      if (!val) return;
+      addFolder(val);
+      setFolder(meetingId, val);
+      paint(m);
     });
   };
 

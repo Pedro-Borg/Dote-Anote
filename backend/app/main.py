@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import CORS_ORIGINS, gemini_configured
 from .database import init_db
-from .routes import meetings
+from .routes import meetings, transcription
 
 app = FastAPI(
     title="Dote-anote API",
@@ -45,3 +45,4 @@ def health() -> dict[str, object]:
 
 
 app.include_router(meetings.router)
+app.include_router(transcription.router)

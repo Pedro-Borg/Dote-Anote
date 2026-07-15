@@ -73,19 +73,35 @@ class GeminiError(RuntimeError):
     pass
 
 
-def _client():
-    if not gemini_configured():
+_LANG_NAMES = {"pt": "Brazilian Portuguese", "en": "English", "es": "Spanish"}
+
+
+def lang_hint(language: str | None) -> str:
+    """Extra instruction forcing the output language, or '' for automatic."""
+    name = _LANG_NAMES.get((language or "").strip().lower())
+    return f"\n\nAlways write the output in {name}." if name else ""
+
+
+def _resolve_key(api_key: str | None) -> str:
+    """Prefer a per-request key (from the device), else the backend .env key."""
+    key = (api_key or GEMINI_API_KEY or "").strip()
+    if not key or key == "PUT_MY_GEMINI_API_KEY_HERE":
         raise GeminiError(
-            "GEMINI_API_KEY is not set. Copy backend/.env.example to backend/.env "
-            "and add your real key."
+            "Gemini API key is not configured. Set it in the app Settings "
+            "(Transcription API) or in backend/.env."
         )
+    return key
+
+
+def _client(api_key: str | None = None):
+    key = _resolve_key(api_key)
     try:
         from google import genai  # lazy import
     except ImportError as exc:  # pragma: no cover
         raise GeminiError(
             "google-genai is not installed. Run: pip install -r requirements.txt"
         ) from exc
-    return genai.Client(api_key=GEMINI_API_KEY)
+    return genai.Client(api_key=key)
 
 
 def _extract_json(text: str) -> Any:
@@ -130,18 +146,32 @@ def _upload_audio(client, path: Path, mime: str):
     return uploaded
 
 
-def transcribe(audio_file: str, extension: str) -> list[dict[str, Any]]:
+def _gen_config(temperature: float | None) -> dict[str, Any]:
+    cfg: dict[str, Any] = {"response_mime_type": "application/json"}
+    if temperature is not None:
+        cfg["temperature"] = float(temperature)
+    return cfg
+
+
+def transcribe(
+    audio_file: str,
+    extension: str,
+    api_key: str | None = None,
+    model: str | None = None,
+    temperature: float | None = None,
+    language: str | None = None,
+) -> list[dict[str, Any]]:
     """Return a list of transcription segments (speaker/start/end/text)."""
-    client = _client()
+    client = _client(api_key)
     path = Path(audio_file)
     if not path.exists():
         raise GeminiError(f"Audio file not found: {audio_file}")
 
     uploaded = _upload_audio(client, path, mime_for(extension))
     resp = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[TRANSCRIPTION_PROMPT, uploaded],
-        config={"response_mime_type": "application/json"},
+        model=(model or GEMINI_MODEL),
+        contents=[TRANSCRIPTION_PROMPT + lang_hint(language), uploaded],
+        config=_gen_config(temperature),
     )
     data = _extract_json(resp.text)
     segments = data.get("transcription", data) if isinstance(data, dict) else data
@@ -150,18 +180,34 @@ def transcribe(audio_file: str, extension: str) -> list[dict[str, Any]]:
     return segments
 
 
-def generate_minutes(transcription: list[dict[str, Any]]) -> dict[str, Any]:
+def generate_minutes(
+    transcription: list[dict[str, Any]],
+    api_key: str | None = None,
+    model: str | None = None,
+    temperature: float | None = None,
+    language: str | None = None,
+) -> dict[str, Any]:
     """Return formal meeting minutes derived only from the transcription."""
-    client = _client()
+    client = _client(api_key)
     transcript_text = json.dumps(
         {"transcription": transcription}, ensure_ascii=False, indent=2
     )
     resp = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[MINUTES_PROMPT, "\n\nTranscription:\n" + transcript_text],
-        config={"response_mime_type": "application/json"},
+        model=(model or GEMINI_MODEL),
+        contents=[MINUTES_PROMPT + lang_hint(language), "\n\nTranscription:\n" + transcript_text],
+        config=_gen_config(temperature),
     )
     data = _extract_json(resp.text)
     if not isinstance(data, dict):
         raise GeminiError("Minutes response was not a JSON object.")
     return data
+
+
+def ping(api_key: str | None = None, model: str | None = None) -> None:
+    """Lightweight connectivity/auth check for the Test button. Raises on failure."""
+    client = _client(api_key)
+    # A tiny text generation validates both the key and the model name.
+    client.models.generate_content(
+        model=(model or GEMINI_MODEL),
+        contents=["ping"],
+    )

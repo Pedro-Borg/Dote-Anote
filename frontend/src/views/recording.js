@@ -2,11 +2,30 @@
 import { topBar, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import { startRecording, stopRecording, getRecordingBlob } from '../recorder/index.js';
-import { createMeeting, uploadAudio, processMeeting } from '../api.js';
+import { createMeeting, updateMeeting } from '../api.js';
 import { isNative } from '../config.js';
 import { saveAudioRef } from '../storage/localFiles.js';
+import { getProviderSettings, needsApiKey, providerLabel, languageLabel } from '../storage/providerSettings.js';
+import { setMeetingMeta } from '../storage/meetingMeta.js';
+import { transcribe, generateMinutes } from '../ai/localAI.js';
 
 export async function render(root) {
+  // Guard: a non-Gemini provider requires an API key configured in Settings.
+  // Don't start a recording the backend can't process.
+  const providerSettings = getProviderSettings();
+  if (needsApiKey(providerSettings)) {
+    root.innerHTML = `
+      ${topBar()}
+      <main class="max-w-xl mx-auto px-container-padding pt-16 text-center">
+        <span class="material-symbols-outlined text-primary text-5xl">key_off</span>
+        <h2 class="text-headline-md font-headline-md text-white uppercase tracking-tight mt-4 mb-2">API não configurada</h2>
+        <p class="text-on-surface-variant mb-6">Configure a API Key de <span class="text-primary">${esc(providerLabel(providerSettings.provider))}</span> em Configurações › Artificial Intelligence antes de gravar.</p>
+        <button id="to-settings" class="bg-[#ff1a1a] text-white px-6 py-3 rounded-lg font-bold uppercase tracking-widest">Abrir Configurações</button>
+      </main>`;
+    root.querySelector('#to-settings').addEventListener('click', () => navigate('#/settings'));
+    return;
+  }
+
   const defaultTitle = `Reunião ${new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
 
   root.innerHTML = `
@@ -96,16 +115,17 @@ export async function render(root) {
     stopBtn.disabled = true;
     clearInterval(wfInterval);
     clearInterval(timerInterval);
+    let meetingId = null;
     try {
       const stopResult = await stopRecording();
-      showOverlay('Enviando áudio...');
+      showOverlay('Preparando áudio...');
       const { blob, filename, mimeType } = await getRecordingBlob(stopResult);
 
       const title = root.querySelector('#title').value.trim() || 'Reunião sem título';
       const meeting = await createMeeting(title);
+      meetingId = meeting.id;
 
-      // Keep a device-local copy linked to this meeting so the user controls it
-      // (open / keep / delete). Non-fatal if it fails — upload still proceeds.
+      // Keep a device-local copy linked to this meeting (open / keep / delete).
       try {
         if (isNative) {
           await saveAudioRef(meeting.id, {
@@ -121,16 +141,38 @@ export async function render(root) {
         }
       } catch (_) { /* local persistence is best-effort */ }
 
-      await uploadAudio(meeting.id, blob, filename);
+      // Record which AI is processing this meeting (kept on device).
+      const durationMs = stopResult.durationMs || seconds * 1000;
+      try {
+        setMeetingMeta(meeting.id, {
+          provider: providerSettings.provider,
+          providerLabel: providerLabel(providerSettings.provider),
+          model: providerSettings.model || '',
+          language: providerSettings.language,
+          durationMs,
+          processedAt: new Date().toISOString(),
+        });
+      } catch (_) { /* best-effort */ }
 
-      overlayText.textContent = 'Processando com IA...';
-      await processMeeting(meeting.id);
+      await updateMeeting(meeting.id, { status: 'processing' });
 
+      // On-device AI: device -> provider directly (no backend / localhost).
+      overlayText.textContent = 'Transcrevendo com IA...';
+      const transcription = await transcribe(blob, mimeType, providerSettings);
+
+      overlayText.textContent = 'Gerando ata...';
+      const minutes = await generateMinutes(transcription, providerSettings);
+
+      await updateMeeting(meeting.id, { status: 'completed', transcription, minutes, error: null });
       navigate(`#/meeting/${meeting.id}`);
     } catch (e) {
+      // Never lose the meeting: mark it failed (transcription/ata kept if any).
+      if (meetingId) {
+        try { await updateMeeting(meetingId, { status: 'failed', error: e.message }); } catch (_) { /* noop */ }
+      }
       overlay.classList.add('hidden');
       stopBtn.disabled = false;
-      showError(`Falha ao finalizar: ${e.message}`);
+      showError(`Falha ao processar: ${e.message}`);
     }
   });
 

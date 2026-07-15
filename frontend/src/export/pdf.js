@@ -10,9 +10,6 @@
  *   - Android: write to app cache, then open the native share/save sheet.
  */
 import { jsPDF } from 'jspdf';
-import { Filesystem, Directory } from '@capacitor/filesystem';
-import { Share } from '@capacitor/share';
-import { isNative } from '../config.js';
 
 const APP_NAME = 'Dote-anote';
 const TAGLINE = 'Grave. Transcreva. Organize.';
@@ -171,31 +168,4 @@ function pdfName(title, kind) {
     .replace(/^-+|-+$/g, '')
     .slice(0, 40) || 'reuniao';
   return `dote-anote-${slug}-${kind}.pdf`;
-}
-
-/**
- * Deliver the generated PDF to the user.
- * Web: triggers a download. Android: writes to cache then opens the share sheet.
- */
-export async function savePdf(doc, filename) {
-  if (!isNative) {
-    doc.save(filename);
-    return { shared: false };
-  }
-  // Native: write base64 to cache, share via the OS sheet (save/print/send).
-  const base64 = doc.output('datauristring').split('base64,')[1];
-  await Filesystem.writeFile({
-    path: filename,
-    data: base64,
-    directory: Directory.Cache,
-    recursive: true,
-  });
-  const { uri } = await Filesystem.getUri({ path: filename, directory: Directory.Cache });
-  await Share.share({
-    title: filename,
-    text: 'Dote-anote — PDF',
-    url: uri,
-    dialogTitle: 'Compartilhar / salvar PDF',
-  });
-  return { shared: true };
 }
