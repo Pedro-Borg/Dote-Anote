@@ -146,13 +146,48 @@ export async function getPlayableSrc(meetingId) {
 }
 
 /**
- * Get the audio blob for transcription retry (web only).
- * Returns the Blob or null if unavailable / not web.
+ * Get the audio blob for transcription retry.
+ * Handles both web (IndexedDB) and native (Capacitor Filesystem).
  */
 export async function getAudioBlob(meetingId) {
   const m = getAudioMeta(meetingId);
   if (!m || m.deleted) return null;
-  if (m.native) return null; // native uses file path, not blob
+
+  if (m.native) {
+    // Native: read file and convert to Blob
+    if (!m.filename) return null;
+    try {
+      const data = await Filesystem.readFile({
+        directory: Directory.External,
+        path: `${RECORDINGS_SUBDIR}/${m.filename}`,
+      });
+      // Convert base64 data to Blob
+      const binaryString = atob(data.data);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: m.mimeType || 'audio/mp4' });
+    } catch (e) {
+      // Fallback: try absolute path if uri exists
+      if (m.uri) {
+        try {
+          const data = await Filesystem.readFile({ path: m.uri });
+          const binaryString = atob(data.data);
+          const bytes = new Uint8Array(binaryString.length);
+          for (let i = 0; i < binaryString.length; i++) {
+            bytes[i] = binaryString.charCodeAt(i);
+          }
+          return new Blob([bytes], { type: m.mimeType || 'audio/mp4' });
+        } catch (_) {
+          return null;
+        }
+      }
+      return null;
+    }
+  }
+
+  // Web: retrieve from IndexedDB
   return await idbGet(meetingId);
 }
 
