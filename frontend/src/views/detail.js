@@ -343,6 +343,11 @@ export async function render(root, params) {
         const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
         const currentSettings = getProviderSettings();
 
+        // Validate API key is configured
+        if (!currentSettings.apiKey || !currentSettings.apiKey.trim()) {
+          throw new Error('API Key não configurada. Acesse Configurações › Artificial Intelligence e configure a chave antes de tentar novamente.');
+        }
+
         const providerSettings = {
           provider: meta.provider || currentSettings.provider,
           apiKey: currentSettings.apiKey,
