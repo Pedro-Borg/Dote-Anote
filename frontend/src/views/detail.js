@@ -337,7 +337,7 @@ export async function render(root, params) {
       retryBtn.disabled = true;
       try {
         const blob = await getAudioBlob(meetingId);
-        if (!blob) throw new Error('Áudio não está disponível neste dispositivo para tentar novamente.');
+        if (!blob) throw new Error('Áudio indisponível.');
 
         const meta = getMeetingMeta(meetingId);
         const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
@@ -345,7 +345,7 @@ export async function render(root, params) {
 
         // Validate API key is configured
         if (!currentSettings.apiKey || !currentSettings.apiKey.trim()) {
-          throw new Error('API Key não configurada. Acesse Configurações › Artificial Intelligence e configure a chave antes de tentar novamente.');
+          throw new Error('API Key não configurada em Configurações › Artificial Intelligence.');
         }
 
         const providerSettings = {
@@ -357,28 +357,43 @@ export async function render(root, params) {
           baseUrl: currentSettings.baseUrl || '',
         };
 
-        await updateMeeting(meetingId, { status: 'processing', error: null });
-        meeting.status = 'processing';
-        meeting.error = null;
-        paint(meeting);
+        try {
+          await updateMeeting(meetingId, { status: 'processing', error: null });
+          meeting.status = 'processing';
+          meeting.error = null;
+          paint(meeting);
+        } catch (e) {
+          console.error('Paint error:', e);
+        }
 
         const mimeType = audioMeta?.mimeType || 'audio/webm';
         const transcription = await transcribe(blob, mimeType, providerSettings);
         const minutes = await generateMinutes(transcription, providerSettings);
 
-        await updateMeeting(meetingId, { status: 'completed', transcription, minutes, error: null });
-        meeting.status = 'completed';
-        meeting.transcription = transcription;
-        meeting.minutes = minutes;
-        meeting.error = null;
-        paint(meeting);
-      } catch (e) {
         try {
-          await updateMeeting(meetingId, { status: 'failed', error: e.message });
+          await updateMeeting(meetingId, { status: 'completed', transcription, minutes, error: null });
+          meeting.status = 'completed';
+          meeting.transcription = transcription;
+          meeting.minutes = minutes;
+          meeting.error = null;
+          paint(meeting);
+        } catch (e) {
+          console.error('Paint error on success:', e);
+        }
+      } catch (e) {
+        const errorMsg = String(e?.message || e || 'Erro desconhecido').slice(0, 200);
+        try {
+          await updateMeeting(meetingId, { status: 'failed', error: errorMsg });
         } catch (_) { /* noop */ }
         meeting.status = 'failed';
-        meeting.error = e.message;
-        paint(meeting);
+        meeting.error = errorMsg;
+        try {
+          paint(meeting);
+        } catch (paintErr) {
+          console.error('Paint error on failure:', paintErr);
+        }
+      } finally {
+        retryBtn.disabled = false;
       }
     });
 
