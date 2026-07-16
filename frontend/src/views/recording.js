@@ -158,21 +158,38 @@ export async function render(root) {
 
       // On-device AI: device -> provider directly (no backend / localhost).
       overlayText.textContent = 'Transcrevendo com IA...';
-      const transcription = await transcribe(blob, mimeType, providerSettings);
+      let transcription;
+      try {
+        transcription = await transcribe(blob, mimeType, providerSettings);
+      } catch (transcribeErr) {
+        await updateMeeting(meeting.id, { status: 'failed', error: transcribeErr.message });
+        navigate(`#/meeting/${meeting.id}`);
+        return;
+      }
 
       overlayText.textContent = 'Gerando ata...';
-      const minutes = await generateMinutes(transcription, providerSettings);
+      let minutes = null;
+      try {
+        minutes = await generateMinutes(transcription, providerSettings);
+      } catch (minutesErr) {
+        // Keep transcription even if minutes fail
+        await updateMeeting(meeting.id, { status: 'completed', transcription, minutes: null, error: `Ata falhou: ${minutesErr.message}` });
+        navigate(`#/meeting/${meeting.id}`);
+        return;
+      }
 
       await updateMeeting(meeting.id, { status: 'completed', transcription, minutes, error: null });
       navigate(`#/meeting/${meeting.id}`);
     } catch (e) {
-      // Never lose the meeting: mark it failed (transcription/ata kept if any).
+      // Fallback for unexpected errors
       if (meetingId) {
         try { await updateMeeting(meetingId, { status: 'failed', error: e.message }); } catch (_) { /* noop */ }
+        navigate(`#/meeting/${meetingId}`);
+      } else {
+        overlay.classList.add('hidden');
+        stopBtn.disabled = false;
+        showError(`Falha inesperada: ${e.message}`);
       }
-      overlay.classList.add('hidden');
-      stopBtn.disabled = false;
-      showError(`Falha ao processar: ${e.message}`);
     }
   });
 
