@@ -416,6 +416,12 @@ export async function render(root, params) {
       retryBtn.disabled = true;
       try {
         const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
+
+        // For native Android, can't load into memory - must use backend
+        if (audioMeta?.native) {
+          throw new Error('Áudio nativo. Clique "Dividir e Tentar" pra usar backend, ou re-grave em arquivo menor.');
+        }
+
         const isLargeFile = audioMeta?.size && audioMeta.size > 150 * 1024 * 1024;
         const blob = await getAudioBlob(meetingId, isLargeFile);
         if (!blob) throw new Error('Áudio indisponível.');
