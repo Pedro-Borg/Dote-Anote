@@ -1,6 +1,6 @@
 /** Meeting detail — transcription + minutes tabs, live status polling, copy actions.
  *  Reuses markup from the "Detalhes da Transcrição" and "Resumo da IA" mockups. */
-import { getMeeting, updateMeeting } from '../api.js';
+import { getMeeting, updateMeeting, processAudioBackend } from '../api.js';
 import { topBar, bottomNav, statusLabel, fmtDate, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import {
@@ -337,15 +337,8 @@ export async function render(root, params) {
       retryBtn.disabled = true;
       try {
         const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
-
-        // Check file size before attempting to load
-        const MAX_RETRY_MB = 150;
-        if (audioMeta?.size && audioMeta.size > MAX_RETRY_MB * 1024 * 1024) {
-          const sizeMB = Math.round(audioMeta.size / 1024 / 1024);
-          throw new Error(`Áudio grande demais (${sizeMB}MB). Retry é limitado a ${MAX_RETRY_MB}MB. Recomendado: gravar novo áudio ou aguardar backend processing.`);
-        }
-
-        const blob = await getAudioBlob(meetingId);
+        const isLargeFile = audioMeta?.size && audioMeta.size > 150 * 1024 * 1024;
+        const blob = await getAudioBlob(meetingId, isLargeFile);
         if (!blob) throw new Error('Áudio indisponível.');
 
         const meta = getMeetingMeta(meetingId);
@@ -375,8 +368,25 @@ export async function render(root, params) {
         }
 
         const mimeType = audioMeta?.mimeType || 'audio/webm';
-        const transcription = await transcribe(blob, mimeType, providerSettings);
-        const minutes = await generateMinutes(transcription, providerSettings);
+
+        // Route based on file size: device <150MB, backend >150MB
+        let transcription, minutes;
+
+        if (isLargeFile) {
+          // Use backend for large files
+          try {
+            const result = await processAudioBackend(blob, mimeType, providerSettings);
+            transcription = result.transcription;
+            minutes = result.minutes;
+            if (result.error) throw new Error(result.error);
+          } catch (e) {
+            throw new Error(`Backend: ${e.message}`);
+          }
+        } else {
+          // Use device for small files
+          transcription = await transcribe(blob, mimeType, providerSettings);
+          minutes = await generateMinutes(transcription, providerSettings);
+        }
 
         try {
           await updateMeeting(meetingId, { status: 'completed', transcription, minutes, error: null });

@@ -148,16 +148,17 @@ export async function getPlayableSrc(meetingId) {
 /**
  * Get the audio blob for transcription retry.
  * Handles both web (IndexedDB) and native (Capacitor Filesystem).
- * Large files (>150MB) are not supported for retry due to mobile memory constraints.
+ * Device-side processing limit: 150MB. Backend can handle larger files.
  */
-export async function getAudioBlob(meetingId) {
+export async function getAudioBlob(meetingId, forBackend = false) {
   const m = getAudioMeta(meetingId);
   if (!m || m.deleted) return null;
 
-  // Reject very large files that can't be loaded into memory on mobile
-  const MAX_SIZE_MB = 150;
-  if (typeof m.size === 'number' && m.size > MAX_SIZE_MB * 1024 * 1024) {
-    throw new Error(`Áudio grande demais (${Math.round(m.size / 1024 / 1024)}MB > ${MAX_SIZE_MB}MB).`);
+  // Check file size
+  // Device: max 150MB, Backend: max 1000MB
+  const maxMB = forBackend ? 1000 : 150;
+  if (typeof m.size === 'number' && m.size > maxMB * 1024 * 1024) {
+    throw new Error(`Áudio grande demais (${Math.round(m.size / 1024 / 1024)}MB > ${maxMB}MB).`);
   }
 
   if (m.native) {

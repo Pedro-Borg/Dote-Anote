@@ -21,3 +21,40 @@ export async function testTranscription(cfg) {
   await ping(cfg);
   return { ok: true, provider: cfg.provider };
 }
+
+/** Process audio via backend (for large files >150MB). */
+export async function processAudioBackend(blob, mimeType, cfg, backendUrl = 'http://localhost:8000') {
+  const formData = new FormData();
+  formData.append('audio', blob, `audio${getExtFromMime(mimeType)}`);
+  formData.append('provider', cfg.provider || 'gemini');
+  formData.append('api_key', cfg.apiKey || '');
+  formData.append('model', cfg.model || '');
+  formData.append('language', cfg.language || 'auto');
+  formData.append('temperature', cfg.temperature != null ? String(cfg.temperature) : '');
+  formData.append('base_url', cfg.baseUrl || '');
+
+  const resp = await fetch(`${backendUrl}/api/transcription/process`, {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!resp.ok) {
+    const error = await resp.text();
+    throw new Error(`Backend error: ${error}`);
+  }
+
+  return resp.json();
+}
+
+function getExtFromMime(mime) {
+  const map = {
+    'audio/mp3': '.mp3',
+    'audio/mpeg': '.mp3',
+    'audio/wav': '.wav',
+    'audio/webm': '.webm',
+    'audio/mp4': '.m4a',
+    'audio/x-m4a': '.m4a',
+    'audio/aac': '.aac',
+  };
+  return map[mime] || '.m4a';
+}
