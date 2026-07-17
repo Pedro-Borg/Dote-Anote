@@ -94,7 +94,7 @@ function minutesHtml(min) {
 
 function statusBanner(m) {
   if (m.status === 'failed') {
-    return `<div class="mb-6 p-4 rounded-xl border border-error/50 bg-error-container/20"><div class="flex items-center gap-2 text-error"><span class="material-symbols-outlined">error</span><span class="font-label-sm uppercase tracking-widest">Falha no processamento</span></div><p class="text-on-surface-variant text-body-md mt-2">${esc(m.error || 'Erro desconhecido.')}</p><button id="retry-btn" class="mt-3 flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-black font-label-sm uppercase tracking-widest hover:bg-primary/80"><span class="material-symbols-outlined text-[18px]">refresh</span> Tentar Novamente</button></div>`;
+    return `<div class="mb-6 p-4 rounded-xl border border-error/50 bg-error-container/20"><div class="flex items-center gap-2 text-error"><span class="material-symbols-outlined">error</span><span class="font-label-sm uppercase tracking-widest">Falha no processamento</span></div><p class="text-on-surface-variant text-body-md mt-2">${esc(m.error || 'Erro desconhecido.')}</p><div class="mt-3 flex flex-wrap gap-2"><button id="retry-btn" class="flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-black font-label-sm uppercase tracking-widest hover:bg-primary/80"><span class="material-symbols-outlined text-[18px]">refresh</span> Tentar Novamente</button><button id="split-btn" class="flex items-center gap-2 px-4 py-2 rounded-lg border border-primary text-primary font-label-sm uppercase tracking-widest hover:bg-primary/10"><span class="material-symbols-outlined text-[18px]">cut</span> Dividir e Tentar</button></div></div>`;
   }
   if (IN_PROGRESS.has(m.status)) {
     return `<div class="mb-6 p-4 rounded-xl border border-surface-container-highest bg-surface-container-low flex items-center gap-3"><span class="material-symbols-outlined text-primary animate-spin">progress_activity</span><span class="font-label-sm text-on-surface uppercase tracking-widest">${esc(statusLabel(m.status))}...</span></div>`;
@@ -329,6 +329,29 @@ export async function render(root, params) {
       } catch (_) {
         copyLabel.textContent = 'Falha ao copiar';
       }
+    });
+
+    // --- split and retry for large audio ---
+    const splitBtn = root.querySelector('#split-btn');
+    splitBtn?.addEventListener('click', async () => {
+      const message = `Opções pra áudio grande (>150MB):
+
+1. Gravar novamente em chunks:
+   - Parte 1: 0-45min
+   - Parte 2: 45-90min
+   - E assim por diante
+   - Transcrever cada parte separadamente
+
+2. Comprimir áudio:
+   - Reduzir bitrate (48kbps em vez de 128kbps)
+   - Diminui tamanho ~50%
+
+3. Usar backend (se configurado):
+   - Conectar à internet
+   - Backend processa arquivo completo
+
+Qual opção?`;
+      window.alert(message);
     });
 
     // --- retry transcription on failed status ---
