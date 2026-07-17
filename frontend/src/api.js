@@ -58,3 +58,28 @@ function getExtFromMime(mime) {
   };
   return map[mime] || '.m4a';
 }
+
+/** Split large audio into chunks and process via backend. */
+export async function splitProcessAudioBackend(blob, mimeType, cfg, backendUrl = 'http://localhost:8000') {
+  const formData = new FormData();
+  formData.append('audio', blob, `audio${getExtFromMime(mimeType)}`);
+  formData.append('provider', cfg.provider || 'gemini');
+  formData.append('api_key', cfg.apiKey || '');
+  formData.append('model', cfg.model || '');
+  formData.append('language', cfg.language || 'auto');
+  formData.append('temperature', cfg.temperature != null ? String(cfg.temperature) : '');
+  formData.append('base_url', cfg.baseUrl || '');
+  formData.append('chunk_size_seconds', '2700');  // 45 minutes
+
+  const resp = await fetch(`${backendUrl}/api/transcription/split-process`, {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!resp.ok) {
+    const error = await resp.text();
+    throw new Error(`Backend split error: ${error}`);
+  }
+
+  return resp.json();
+}

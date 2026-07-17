@@ -1,6 +1,6 @@
 /** Meeting detail — transcription + minutes tabs, live status polling, copy actions.
  *  Reuses markup from the "Detalhes da Transcrição" and "Resumo da IA" mockups. */
-import { getMeeting, updateMeeting, processAudioBackend } from '../api.js';
+import { getMeeting, updateMeeting, processAudioBackend, splitProcessAudioBackend } from '../api.js';
 import { topBar, bottomNav, statusLabel, fmtDate, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import {
@@ -334,24 +334,74 @@ export async function render(root, params) {
     // --- split and retry for large audio ---
     const splitBtn = root.querySelector('#split-btn');
     splitBtn?.addEventListener('click', async () => {
-      const message = `Opções pra áudio grande (>150MB):
+      splitBtn.disabled = true;
+      try {
+        const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
+        const blob = await getAudioBlob(meetingId, true);  // forBackend=true
+        if (!blob) throw new Error('Áudio indisponível.');
 
-1. Gravar novamente em chunks:
-   - Parte 1: 0-45min
-   - Parte 2: 45-90min
-   - E assim por diante
-   - Transcrever cada parte separadamente
+        const meta = getMeetingMeta(meetingId);
+        const currentSettings = getProviderSettings();
 
-2. Comprimir áudio:
-   - Reduzir bitrate (48kbps em vez de 128kbps)
-   - Diminui tamanho ~50%
+        if (!currentSettings.apiKey || !currentSettings.apiKey.trim()) {
+          throw new Error('API Key não configurada em Configurações › Artificial Intelligence.');
+        }
 
-3. Usar backend (se configurado):
-   - Conectar à internet
-   - Backend processa arquivo completo
+        const providerSettings = {
+          provider: meta.provider || currentSettings.provider,
+          apiKey: currentSettings.apiKey,
+          model: meta.model || currentSettings.model || '',
+          language: meta.language || currentSettings.language || 'auto',
+          temperature: currentSettings.temperature,
+          baseUrl: currentSettings.baseUrl || '',
+        };
 
-Qual opção?`;
-      window.alert(message);
+        try {
+          await updateMeeting(meetingId, { status: 'processing', error: null });
+          meeting.status = 'processing';
+          meeting.error = null;
+          paint(meeting);
+        } catch (e) {
+          console.error('Paint error:', e);
+        }
+
+        const mimeType = audioMeta?.mimeType || 'audio/webm';
+
+        // Split and process via backend
+        try {
+          const result = await splitProcessAudioBackend(blob, mimeType, providerSettings);
+          const transcription = result.transcription;
+          const minutes = result.minutes;
+          if (result.error) throw new Error(result.error);
+
+          try {
+            await updateMeeting(meetingId, { status: 'completed', transcription, minutes, error: null });
+            meeting.status = 'completed';
+            meeting.transcription = transcription;
+            meeting.minutes = minutes;
+            meeting.error = null;
+            paint(meeting);
+          } catch (e) {
+            console.error('Paint error on success:', e);
+          }
+        } catch (e) {
+          throw new Error(`Backend split: ${e.message}`);
+        }
+      } catch (e) {
+        const errorMsg = String(e?.message || e || 'Erro desconhecido').slice(0, 200);
+        try {
+          await updateMeeting(meetingId, { status: 'failed', error: errorMsg });
+        } catch (_) { /* noop */ }
+        meeting.status = 'failed';
+        meeting.error = errorMsg;
+        try {
+          paint(meeting);
+        } catch (paintErr) {
+          console.error('Paint error on failure:', paintErr);
+        }
+      } finally {
+        splitBtn.disabled = false;
+      }
     });
 
     // --- retry transcription on failed status ---
