@@ -131,11 +131,12 @@ function actionBtn(id, icon, label, disabled = false) {
   </button>`;
 }
 
-/** Toolbar: audio open/delete + export (PDF/DOCX/MD/TXT with Android share). */
+/** Toolbar: audio open/delete/export + export (PDF/DOCX/MD/TXT with Android share). */
 function actionsHtml(hasData, aAvail, aDeleted) {
   let audioBlock = '';
   if (aAvail) {
     audioBlock = actionBtn('open-audio', 'play_circle', 'Abrir áudio')
+      + actionBtn('export-audio', 'download', 'Exportar áudio')
       + actionBtn('del-audio', 'delete', 'Excluir áudio');
   } else if (aDeleted) {
     audioBlock = `<span class="flex items-center gap-2 text-on-secondary-container font-label-sm uppercase tracking-widest">
@@ -517,6 +518,30 @@ export async function render(root, params) {
         holder.classList.remove('hidden');
       } catch (e) {
         showActionMsg(`Falha ao abrir áudio: ${e.message}`, false);
+      }
+    });
+
+    root.querySelector('#export-audio')?.addEventListener('click', async () => {
+      try {
+        const src = await getPlayableSrc(meetingId);
+        if (!src) { showActionMsg('Áudio indisponível.', false); return; }
+
+        // Create download link
+        const link = document.createElement('a');
+        link.href = src;
+
+        // Get audio filename from meta or use default
+        const audioMeta = getAudioMeta(meetingId);
+        link.download = audioMeta?.filename || `audio_${meetingId}.m4a`;
+
+        // Trigger download
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+
+        showActionMsg('Áudio exportado.', true);
+      } catch (e) {
+        showActionMsg(`Falha ao exportar: ${e.message}`, false);
       }
     });
 
