@@ -336,11 +336,18 @@ export async function render(root, params) {
     retryBtn?.addEventListener('click', async () => {
       retryBtn.disabled = true;
       try {
+        const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
+
+        // Check file size before attempting to load
+        const MAX_SIZE_MB = 300;
+        if (audioMeta?.size && audioMeta.size > MAX_SIZE_MB * 1024 * 1024) {
+          throw new Error(`Áudio muito grande (${Math.round(audioMeta.size / 1024 / 1024)}MB). Use <${MAX_SIZE_MB}MB pra retry.`);
+        }
+
         const blob = await getAudioBlob(meetingId);
         if (!blob) throw new Error('Áudio indisponível.');
 
         const meta = getMeetingMeta(meetingId);
-        const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
         const currentSettings = getProviderSettings();
 
         // Validate API key is configured
