@@ -162,7 +162,15 @@ export async function getAudioBlob(meetingId, forBackend = false) {
   }
 
   if (m.native) {
-    // Native: read file and convert to Blob
+    // Native: Android file on disk
+    // For large files, cannot load into memory (causes OOM)
+    // Limit to 500MB for safety on mobile devices
+    const MAX_NATIVE_MB = 500;
+    if (typeof m.size === 'number' && m.size > MAX_NATIVE_MB * 1024 * 1024) {
+      throw new Error(`Áudio nativo muito grande (${Math.round(m.size / 1024 / 1024)}MB). Limite: ${MAX_NATIVE_MB}MB.`);
+    }
+
+    // Try to read file
     if (!m.filename) return null;
     try {
       const data = await Filesystem.readFile({
@@ -177,20 +185,6 @@ export async function getAudioBlob(meetingId, forBackend = false) {
       }
       return new Blob([bytes], { type: m.mimeType || 'audio/mp4' });
     } catch (e) {
-      // Fallback: try absolute path if uri exists
-      if (m.uri) {
-        try {
-          const data = await Filesystem.readFile({ path: m.uri });
-          const binaryString = atob(data.data);
-          const bytes = new Uint8Array(binaryString.length);
-          for (let i = 0; i < binaryString.length; i++) {
-            bytes[i] = binaryString.charCodeAt(i);
-          }
-          return new Blob([bytes], { type: m.mimeType || 'audio/mp4' });
-        } catch (_) {
-          return null;
-        }
-      }
       return null;
     }
   }
