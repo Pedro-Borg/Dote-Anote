@@ -339,9 +339,10 @@ export async function render(root, params) {
         const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
 
         // Check file size before attempting to load
-        const MAX_SIZE_MB = 300;
-        if (audioMeta?.size && audioMeta.size > MAX_SIZE_MB * 1024 * 1024) {
-          throw new Error(`Áudio muito grande (${Math.round(audioMeta.size / 1024 / 1024)}MB). Use <${MAX_SIZE_MB}MB pra retry.`);
+        const MAX_RETRY_MB = 150;
+        if (audioMeta?.size && audioMeta.size > MAX_RETRY_MB * 1024 * 1024) {
+          const sizeMB = Math.round(audioMeta.size / 1024 / 1024);
+          throw new Error(`Áudio grande demais (${sizeMB}MB). Retry é limitado a ${MAX_RETRY_MB}MB. Recomendado: gravar novo áudio ou aguardar backend processing.`);
         }
 
         const blob = await getAudioBlob(meetingId);
