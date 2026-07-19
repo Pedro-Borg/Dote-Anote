@@ -132,12 +132,90 @@ export async function saveAudioRef(meetingId, ref) {
 }
 
 /**
+ * Append one finished segment to a meeting's audio. Called live as each segment
+ * closes during recording. Native segments reference on-disk files; web segments
+ * store their blob in IndexedDB under a per-segment key.
+ * @param {object} seg { native, index, filename, mimeType, uri?, path?, blob? }
+ */
+export async function saveAudioSegment(meetingId, seg) {
+  const map = readAll();
+  const cur = map[meetingId] || {};
+  const list = Array.isArray(cur.segments) ? cur.segments.slice() : [];
+  let size = cur.size || 0;
+
+  if (seg.native) {
+    list.push({
+      index: seg.index,
+      filename: seg.filename,
+      uri: seg.uri || (seg.path ? `file://${seg.path}` : null),
+      path: seg.path || null,
+    });
+  } else {
+    const key = `${meetingId}::${seg.index}`;
+    if (seg.blob) { await idbPut(key, seg.blob); size += seg.blob.size || 0; }
+    list.push({ index: seg.index, key, filename: seg.filename, size: seg.blob ? seg.blob.size : 0 });
+  }
+
+  list.sort((a, b) => (a.index || 0) - (b.index || 0));
+  map[meetingId] = {
+    ...cur,
+    native: !!seg.native,
+    segmented: true,
+    mimeType: seg.mimeType || cur.mimeType || (seg.native ? 'audio/mp4' : 'audio/webm'),
+    segments: list,
+    size,
+    deleted: false,
+    savedAt: cur.savedAt || new Date().toISOString(),
+  };
+  writeAll(map);
+  return map[meetingId];
+}
+
+/** Ordered segment refs for a meeting, or [] if none / deleted. */
+export function getAudioSegments(meetingId) {
+  const m = getAudioMeta(meetingId);
+  if (!m || m.deleted || !Array.isArray(m.segments)) return [];
+  return m.segments;
+}
+
+/**
+ * All playable <audio src> strings for a meeting, in order (one per segment, or
+ * a single entry for a legacy one-file recording). Web sources are object URLs
+ * the caller should revoke when done.
+ */
+export async function getPlayableSrcs(meetingId) {
+  const m = getAudioMeta(meetingId);
+  if (!m || m.deleted) return [];
+  if (Array.isArray(m.segments) && m.segments.length) {
+    const out = [];
+    for (const s of m.segments) {
+      if (m.native) {
+        if (s.uri) out.push(Capacitor.convertFileSrc(s.uri));
+      } else {
+        const blob = await idbGet(s.key);
+        if (blob) out.push(URL.createObjectURL(blob));
+      }
+    }
+    return out;
+  }
+  const single = await getPlayableSrc(meetingId);
+  return single ? [single] : [];
+}
+
+/**
  * A source string usable as an <audio src>, or null if unavailable.
- * Web returns an object URL the caller should revoke when done.
+ * For segmented recordings this returns the FIRST segment; use getPlayableSrcs()
+ * for the full playlist. Web returns an object URL the caller should revoke.
  */
 export async function getPlayableSrc(meetingId) {
   const m = getAudioMeta(meetingId);
   if (!m || m.deleted) return null;
+  if (Array.isArray(m.segments) && m.segments.length) {
+    const first = m.segments[0];
+    if (m.native) return first.uri ? Capacitor.convertFileSrc(first.uri) : null;
+    const blob = await idbGet(first.key);
+    return blob ? URL.createObjectURL(blob) : null;
+  }
   if (m.native) {
     return m.uri ? Capacitor.convertFileSrc(m.uri) : null;
   }
@@ -197,13 +275,29 @@ export async function getAudioBlob(meetingId, forBackend = false) {
  * Delete the device audio for this meeting. Marks metadata as deleted.
  * Returns true if a deletion was attempted/performed.
  */
-export async function deleteAudio(meetingId) {
-  const m = getAudioMeta(meetingId);
-  if (!m || m.deleted) return false;
-
+async function deleteUnderlyingAudio(m, meetingId) {
+  // Segmented recording: remove every segment file/blob.
+  if (Array.isArray(m.segments) && m.segments.length) {
+    for (const s of m.segments) {
+      if (m.native) {
+        if (s.filename) {
+          try {
+            await Filesystem.deleteFile({
+              directory: Directory.External,
+              path: `${RECORDINGS_SUBDIR}/${s.filename}`,
+            });
+          } catch (e) {
+            try { await Filesystem.deleteFile({ path: s.uri }); } catch (_) { /* gone */ }
+          }
+        }
+      } else if (s.key) {
+        try { await idbDelete(s.key); } catch (_) { /* gone */ }
+      }
+    }
+    return;
+  }
+  // Legacy single-file recording.
   if (m.native) {
-    // Directory.External === getExternalFilesDir(null); RecordingService writes
-    // to <External>/recordings/<filename>.
     if (m.filename) {
       try {
         await Filesystem.deleteFile({
@@ -211,18 +305,35 @@ export async function deleteAudio(meetingId) {
           path: `${RECORDINGS_SUBDIR}/${m.filename}`,
         });
       } catch (e) {
-        // Fallback: try the absolute file:// URI form.
-        try {
-          await Filesystem.deleteFile({ path: m.uri });
-        } catch (_) { /* file may already be gone */ }
+        try { await Filesystem.deleteFile({ path: m.uri }); } catch (_) { /* gone */ }
       }
     }
   } else {
-    await idbDelete(meetingId);
+    try { await idbDelete(meetingId); } catch (_) { /* gone */ }
   }
+}
 
-  patchMeta(meetingId, { deleted: true, path: null, uri: null });
+export async function deleteAudio(meetingId) {
+  const m = getAudioMeta(meetingId);
+  if (!m || m.deleted) return false;
+  await deleteUnderlyingAudio(m, meetingId);
+  patchMeta(meetingId, { deleted: true, path: null, uri: null, segments: [] });
   return true;
+}
+
+/**
+ * Fully remove a meeting's device audio AND its metadata entry (used when the
+ * whole meeting is deleted). Unlike deleteAudio(), which keeps a "deleted" flag
+ * so the detail screen can show "áudio excluído", this leaves no trace.
+ */
+export async function purgeAudio(meetingId) {
+  const m = getAudioMeta(meetingId);
+  if (m && !m.deleted) {
+    await deleteUnderlyingAudio(m, meetingId);
+  }
+  const map = readAll();
+  delete map[meetingId];
+  writeAll(map);
 }
 
 // --- IndexedDB (web audio blobs) -------------------------------------------

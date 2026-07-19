@@ -57,6 +57,15 @@ export function setMeetingMeta(id, patch) {
   return getMeetingMeta(id);
 }
 
+/** Remove a meeting's metadata entry entirely (used when the meeting is deleted). */
+export function removeMeetingMeta(id) {
+  const map = readAll();
+  if (map[id]) {
+    delete map[id];
+    writeAll(map);
+  }
+}
+
 export function setTags(id, tags) {
   return setMeetingMeta(id, { tags: [...new Set((tags || []).map((t) => t.trim()).filter(Boolean))] });
 }
