@@ -50,11 +50,26 @@ const DEFAULT_BASE = {
   [PROVIDER_OPENROUTER]: 'https://openrouter.ai/api',
 };
 
+/** Trim trailing slashes and an accidental trailing "/v1" (callers add /v1/...). */
+function normalizeBase(url) {
+  return String(url || '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
+}
+
 function resolvedBase(cfg) {
-  if (cfg.baseUrl) return cfg.baseUrl.replace(/\/$/, '');
+  // Only the Custom provider uses a user-supplied base URL. Known providers
+  // (OpenAI, Claude, OpenRouter) always use their official endpoint, so a
+  // stale/incorrect base URL can't break them — e.g. an OpenRouter base with a
+  // trailing "/v1" produced "/v1/v1/..." 404s.
+  if (cfg.provider === PROVIDER_CUSTOM) {
+    const b = normalizeBase(cfg.baseUrl);
+    if (!b) throw new AIError('Base URL é obrigatória para o provider Custom.');
+    return b;
+  }
   const b = DEFAULT_BASE[cfg.provider];
-  if (!b) throw new AIError('Base URL é obrigatória para o provider Custom.');
-  return b;
+  if (b) return b;
+  const fromCfg = normalizeBase(cfg.baseUrl);
+  if (fromCfg) return fromCfg;
+  throw new AIError('Base URL é obrigatória para este provider.');
 }
 
 // --- HTTP (native bypasses CORS; web uses fetch) ----------------------------
@@ -160,6 +175,46 @@ export async function transcribe(blob, mime, cfg) {
   return segments;
 }
 
+// --- timestamp stitching for segmented transcription ------------------------
+/** Parse "HH:MM:SS" / "MM:SS" / "SS" (optionally with .ms) into seconds. */
+function parseTs(ts) {
+  if (ts == null) return null;
+  const s = String(ts).trim();
+  if (!s) return null;
+  const parts = s.split(':').map((p) => parseFloat(p));
+  if (parts.some((n) => Number.isNaN(n))) return null;
+  let sec = 0;
+  for (const p of parts) sec = sec * 60 + p;
+  return sec;
+}
+
+/** Format seconds back into "HH:MM:SS". */
+function fmtTs(sec) {
+  const t = Math.max(0, Math.round(sec));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const s = t % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(h)}:${p(m)}:${p(s)}`;
+}
+
+/**
+ * Shift every start/end timestamp in a segment transcription by offsetSec, so
+ * chunk transcriptions line up on a single meeting-wide timeline.
+ */
+export function shiftTranscript(segments, offsetSec) {
+  const off = offsetSec || 0;
+  if (!off) return segments || [];
+  return (segments || []).map((seg) => {
+    const out = { ...seg };
+    const st = parseTs(seg.start);
+    const en = parseTs(seg.end);
+    if (st != null) out.start = fmtTs(st + off);
+    if (en != null) out.end = fmtTs(en + off);
+    return out;
+  });
+}
+
 const UPLOAD_BASE = 'https://generativelanguage.googleapis.com/upload/v1beta/files';
 
 /**
@@ -260,6 +315,53 @@ export async function generateMinutes(transcription, cfg) {
   }
 
   throw new AIError(`Provider desconhecido: ${cfg.provider}`);
+}
+
+// ---------------------------------------------------------------------------
+// Model discovery — list the provider's available models for a valid API key
+// ---------------------------------------------------------------------------
+function dedupeSort(arr) {
+  return [...new Set(arr.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Fetch the list of model ids available for the given provider + key.
+ * Returns string[]. Throws AIError on auth/network failure so the caller can
+ * fall back to the manual model text field.
+ */
+export async function listModels(cfg) {
+  requireKey(cfg);
+
+  if (cfg.provider === PROVIDER_GEMINI) {
+    const url = `${GEMINI_BASE}/models?key=${encodeURIComponent(cfg.apiKey)}&pageSize=1000`;
+    const resp = await httpJson('GET', url, { 'Content-Type': 'application/json' });
+    const models = (resp?.models || [])
+      .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''));
+    return dedupeSort(models);
+  }
+
+  if (cfg.provider === PROVIDER_CLAUDE) {
+    const resp = await httpJson('GET', `${resolvedBase(cfg)}/v1/models`, {
+      'x-api-key': cfg.apiKey,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'Content-Type': 'application/json',
+    });
+    return dedupeSort((resp?.data || []).map((m) => m.id));
+  }
+
+  // openai / openrouter / custom — OpenAI-compatible /v1/models
+  const resp = await httpJson('GET', `${resolvedBase(cfg)}/v1/models`,
+    { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' });
+  let models = (resp?.data || []).map((m) => m.id);
+  if (cfg.provider === PROVIDER_OPENAI) {
+    // Keep chat/completions-capable models; drop embeddings/audio/image/etc.
+    models = models.filter((id) =>
+      /^(gpt|o[0-9]|chatgpt)/i.test(id)
+      && !/(embedding|whisper|tts|audio|dall-e|moderation|realtime|image|transcribe|search|codex)/i.test(id));
+  }
+  return dedupeSort(models);
 }
 
 // ---------------------------------------------------------------------------
