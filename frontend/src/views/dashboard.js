@@ -1,8 +1,9 @@
 /** Dashboard / Home — stat cards, active AI, quick actions, search + filters. */
-import { listMeetings } from '../api.js';
+import { listMeetings, removeMeeting } from '../api.js';
 import { topBar, bottomNav, fmtDate, statusChip, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
-import { isAiConfigured, activeProviderDisplay } from '../storage/providerSettings.js';
+import { isAiConfigured, activeProviderDisplay, getProviderSettings, needsApiKey } from '../storage/providerSettings.js';
+import { importAudioFile } from '../import/importAudio.js';
 import {
   getAllMeetingMeta, getMeetingMeta, listFolders, allKnownTags, fmtDuration,
 } from '../storage/meetingMeta.js';
@@ -80,7 +81,7 @@ function card(m, q) {
   meta.tags.slice(0, 3).forEach((t) => chips.push(`<span class="px-2 py-0.5 rounded-full bg-primary/15 text-primary text-label-sm">${esc(t)}</span>`));
   return `
   <div class="obsidian-card rounded-[18px] p-5 cursor-pointer active:scale-[0.98]" data-id="${esc(m.id)}">
-    <div class="flex justify-between items-start mb-2">
+    <div class="flex justify-between items-start mb-2 gap-3">
       <div class="min-w-0">
         <h3 class="font-headline-lg-mobile text-on-surface mb-1">${highlight(m.title, q)}</h3>
         <div class="flex items-center gap-3 flex-wrap text-on-surface-variant font-label-sm text-label-sm">
@@ -90,6 +91,9 @@ function card(m, q) {
           ${meta.durationMs ? `<span>${esc(fmtDuration(meta.durationMs))}</span>` : ''}
         </div>
       </div>
+      <button data-del="${esc(m.id)}" title="Excluir reunião" class="flex-shrink-0 p-2 -m-1 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10 transition-colors">
+        <span class="material-symbols-outlined text-[20px]">delete</span>
+      </button>
     </div>
     <p class="font-body-md text-on-surface-variant line-clamp-2 italic opacity-80">${highlight(pv.text, pv.q)}</p>
     ${chips.length ? `<div class="flex flex-wrap gap-2 mt-3">${chips.join('')}</div>` : ''}
@@ -128,6 +132,13 @@ export async function render(root) {
             <span class="text-label-sm uppercase tracking-widest font-label-sm">${l}</span>
           </button>`).join('')}
       </div>
+
+      <!-- Import audio -->
+      <button id="qa-import" class="w-full vader-card rounded-[18px] py-3 mb-6 flex items-center justify-center gap-2 text-on-surface-variant hover:text-primary active:scale-[0.99] transition-all">
+        <span class="material-symbols-outlined text-primary">upload_file</span>
+        <span class="text-label-sm uppercase tracking-widest font-label-sm">Importar áudio para transcrição</span>
+      </button>
+      <input id="import-file" type="file" accept="audio/*" class="hidden" />
 
       <!-- Search -->
       <div class="relative mb-4">
@@ -183,6 +194,11 @@ export async function render(root) {
         <span class="material-symbols-outlined text-[40px]">mic</span>
       </button>
     </div>
+
+    <div id="import-overlay" class="fixed inset-0 bg-black/95 backdrop-blur-2xl z-[100] flex-col items-center justify-center hidden">
+      <span class="material-symbols-outlined text-primary text-6xl animate-pulse-red">auto_awesome</span>
+      <p id="import-overlay-text" class="text-primary font-label-sm uppercase tracking-widest mt-4">Transcrevendo...</p>
+    </div>
     ${bottomNav('history')}
   `;
 
@@ -194,6 +210,32 @@ export async function render(root) {
   const searchEl = root.querySelector('#search');
   root.querySelector('#qa-search').addEventListener('click', () => { searchEl.focus(); searchEl.scrollIntoView({ behavior: 'smooth' }); });
   root.querySelector('#qa-hist').addEventListener('click', () => root.querySelector('#list').scrollIntoView({ behavior: 'smooth' }));
+
+  // --- Import audio -> transcribe ---
+  const importInput = root.querySelector('#import-file');
+  root.querySelector('#qa-import').addEventListener('click', () => {
+    if (needsApiKey(getProviderSettings())) { navigate('#/settings'); return; }
+    importInput.click();
+  });
+  importInput.addEventListener('change', async () => {
+    const file = importInput.files && importInput.files[0];
+    if (!file) return;
+    const cfg = getProviderSettings();
+    if (needsApiKey(cfg)) { navigate('#/settings'); return; }
+    const ov = root.querySelector('#import-overlay');
+    const ovText = root.querySelector('#import-overlay-text');
+    ov.classList.remove('hidden'); ov.classList.add('flex');
+    ovText.textContent = 'Enviando áudio...';
+    try {
+      const id = await importAudioFile(file, cfg, (s) => { ovText.textContent = s; });
+      navigate(`#/meeting/${id}`);
+    } catch (e) {
+      ov.classList.add('hidden'); ov.classList.remove('flex');
+      window.alert(`Falha ao importar: ${e.message}`);
+    } finally {
+      importInput.value = '';
+    }
+  });
 
   const list = root.querySelector('#list');
   let meetings = [];
@@ -265,6 +307,25 @@ export async function render(root) {
     }
     list.innerHTML = items.map((m) => card(m, q)).join('');
     list.querySelectorAll('[data-id]').forEach((el) => el.addEventListener('click', () => navigate(`#/meeting/${el.dataset.id}`)));
+    list.querySelectorAll('[data-del]').forEach((btn) => {
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation(); // don't open the card
+        const id = btn.dataset.del;
+        const target = meetings.find((x) => x.id === id);
+        const ok = window.confirm(`Excluir a reunião "${target?.title || ''}"? Transcrição, ata e áudio serão apagados do dispositivo. Esta ação não pode ser desfeita.`);
+        if (!ok) return;
+        btn.disabled = true;
+        try {
+          await removeMeeting(id);
+          meetings = meetings.filter((x) => x.id !== id);
+          renderStats(meetings);
+          applyAndDraw();
+        } catch (e) {
+          btn.disabled = false;
+          window.alert(`Falha ao excluir: ${e.message}`);
+        }
+      });
+    });
   }
   function cmpNewest(a, b) { return new Date(b.created_at) - new Date(a.created_at); }
 

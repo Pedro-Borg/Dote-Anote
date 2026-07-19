@@ -1,10 +1,10 @@
 /** Meeting detail — transcription + minutes tabs, live status polling, copy actions.
  *  Reuses markup from the "Detalhes da Transcrição" and "Resumo da IA" mockups. */
-import { getMeeting, updateMeeting, processAudioBackend, splitProcessAudioBackend } from '../api.js';
+import { getMeeting, updateMeeting, removeMeeting, processAudioBackend, splitProcessAudioBackend } from '../api.js';
 import { topBar, bottomNav, statusLabel, fmtDate, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import {
-  audioAvailable, audioDeleted, getPlayableSrc, deleteAudio,
+  audioAvailable, audioDeleted, getPlayableSrcs, deleteAudio,
   getRetention, RETENTION_DELETE, getAudioBlob, getAudioMeta,
 } from '../storage/localFiles.js';
 import { exportMeeting, EXPORT_FORMATS } from '../export/index.js';
@@ -264,7 +264,12 @@ export async function render(root, params) {
             <span class="bg-surface-container px-2 py-0.5 rounded border border-surface-container-highest">MEETING_NOTE</span>
             <span>•</span><span>${fmtDate(m.created_at)}</span>
           </div>
-          <h2 class="text-headline-md font-headline-md text-white uppercase tracking-tight">${esc(m.title)}</h2>
+          <div class="flex items-start justify-between gap-4">
+            <h2 class="text-headline-md font-headline-md text-white uppercase tracking-tight">${esc(m.title)}</h2>
+            <button id="del-meeting" title="Excluir reunião" class="flex-shrink-0 flex items-center gap-2 px-3 py-2 rounded-lg border border-error/50 text-error hover:bg-error/10 transition-colors font-label-sm uppercase tracking-widest">
+              <span class="material-symbols-outlined text-[18px]">delete_forever</span> <span class="hidden sm:inline">Excluir</span>
+            </button>
+          </div>
         </section>
 
         ${statusBanner(m)}
@@ -296,6 +301,22 @@ export async function render(root, params) {
     `;
 
     root.querySelector('#back').addEventListener('click', () => navigate('#/'));
+
+    const delMeetingBtn = root.querySelector('#del-meeting');
+    delMeetingBtn?.addEventListener('click', async () => {
+      const ok = window.confirm(`Excluir a reunião "${m.title}"? Transcrição, ata e áudio serão apagados do dispositivo. Esta ação não pode ser desfeita.`);
+      if (!ok) return;
+      delMeetingBtn.disabled = true;
+      alive = false; // stop any polling loop before we navigate away
+      try {
+        await removeMeeting(meetingId);
+        navigate('#/');
+      } catch (e) {
+        delMeetingBtn.disabled = false;
+        alive = true;
+        window.alert(`Falha ao excluir: ${e.message}`);
+      }
+    });
 
     let current = 'transcription';
     const transEl = root.querySelector('#content-transcription');
@@ -512,9 +533,20 @@ export async function render(root, params) {
     root.querySelector('#open-audio')?.addEventListener('click', async () => {
       const holder = root.querySelector('#audio-player');
       try {
-        const src = await getPlayableSrc(meetingId);
-        if (!src) { showActionMsg('Áudio indisponível.', false); return; }
-        holder.innerHTML = `<audio controls autoplay src="${esc(src)}" class="w-full"></audio>`;
+        const srcs = await getPlayableSrcs(meetingId);
+        if (!srcs.length) { showActionMsg('Áudio indisponível.', false); return; }
+        // Single player that advances through the segments as a playlist.
+        holder.innerHTML = `<audio id="seg-audio" controls autoplay class="w-full"></audio>${srcs.length > 1 ? `<p id="seg-audio-label" class="text-label-sm text-on-secondary-container mt-2"></p>` : ''}`;
+        const audio = holder.querySelector('#seg-audio');
+        const label = holder.querySelector('#seg-audio-label');
+        let idx = 0;
+        const load = (i) => {
+          audio.src = srcs[i];
+          if (label) label.textContent = `Bloco ${i + 1}/${srcs.length}`;
+          audio.play?.().catch(() => { /* autoplay may be blocked; controls remain */ });
+        };
+        audio.addEventListener('ended', () => { if (idx < srcs.length - 1) { idx++; load(idx); } });
+        load(0);
         holder.classList.remove('hidden');
       } catch (e) {
         showActionMsg(`Falha ao abrir áudio: ${e.message}`, false);
@@ -523,23 +555,21 @@ export async function render(root, params) {
 
     root.querySelector('#export-audio')?.addEventListener('click', async () => {
       try {
-        const src = await getPlayableSrc(meetingId);
-        if (!src) { showActionMsg('Áudio indisponível.', false); return; }
-
-        // Create download link
-        const link = document.createElement('a');
-        link.href = src;
-
-        // Get audio filename from meta or use default
+        const srcs = await getPlayableSrcs(meetingId);
+        if (!srcs.length) { showActionMsg('Áudio indisponível.', false); return; }
         const audioMeta = getAudioMeta(meetingId);
-        link.download = audioMeta?.filename || `audio_${meetingId}.m4a`;
-
-        // Trigger download
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-
-        showActionMsg('Áudio exportado.', true);
+        const ext = (audioMeta?.mimeType || 'audio/mp4').includes('webm') ? 'webm' : 'm4a';
+        srcs.forEach((src, i) => {
+          const link = document.createElement('a');
+          link.href = src;
+          link.download = srcs.length > 1
+            ? `audio_${meetingId}_bloco${i + 1}.${ext}`
+            : (audioMeta?.filename || `audio_${meetingId}.${ext}`);
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+        });
+        showActionMsg(srcs.length > 1 ? `${srcs.length} blocos exportados.` : 'Áudio exportado.', true);
       } catch (e) {
         showActionMsg(`Falha ao exportar: ${e.message}`, false);
       }
