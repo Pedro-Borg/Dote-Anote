@@ -1,17 +1,41 @@
-/** Live recording screen — reuses the "Gravando..." mockup (timer + waveform). */
+/** Live recording screen — records in ~10-min segments and transcribes each one
+ *  live, as it closes, so meetings of any length work (no OOM, no output-limit
+ *  truncation). Reuses the "Gravando..." mockup (timer + waveform). */
 import { topBar, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
-import { startRecording, stopRecording, getRecordingBlob } from '../recorder/index.js';
+import { startRecording, stopRecording } from '../recorder/index.js';
+import { readSegmentBlob } from '../recorder/native-recorder.js';
 import { createMeeting, updateMeeting } from '../api.js';
 import { isNative } from '../config.js';
-import { saveAudioRef } from '../storage/localFiles.js';
-import { getProviderSettings, needsApiKey, providerLabel, languageLabel } from '../storage/providerSettings.js';
+import { saveAudioSegment } from '../storage/localFiles.js';
+import { getProviderSettings, needsApiKey, providerLabel } from '../storage/providerSettings.js';
 import { setMeetingMeta } from '../storage/meetingMeta.js';
-import { transcribe, generateMinutes } from '../ai/localAI.js';
+import { transcribe, generateMinutes, shiftTranscript } from '../ai/localAI.js';
+
+// Nominal segment length (matches the recorders). Used as a timestamp-offset
+// fallback when a segment blob's real duration can't be measured.
+const SEGMENT_SECONDS = 10 * 60;
+
+/** Best-effort duration of an audio blob, in seconds (0 if unknown). */
+function audioDurationSec(blob) {
+  return new Promise((resolve) => {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = new Audio();
+      a.preload = 'metadata';
+      a.onloadedmetadata = () => {
+        const d = a.duration;
+        URL.revokeObjectURL(url);
+        resolve(Number.isFinite(d) && d > 0 ? d : 0);
+      };
+      a.onerror = () => { URL.revokeObjectURL(url); resolve(0); };
+      a.src = url;
+    } catch (_) { resolve(0); }
+  });
+}
 
 export async function render(root) {
-  // Guard: a non-Gemini provider requires an API key configured in Settings.
-  // Don't start a recording the backend can't process.
+  // Guard: every provider needs an API key configured in Settings (full-local).
   const providerSettings = getProviderSettings();
   if (needsApiKey(providerSettings)) {
     root.innerHTML = `
@@ -39,10 +63,12 @@ export async function render(root) {
         <p class="font-label-sm text-label-sm text-on-secondary-container uppercase tracking-[0.2em] mt-3">SIGNAL PROCESSING ACTIVE</p>
       </section>
 
-      <section id="waveform" class="w-full max-w-2xl h-40 flex items-center justify-center gap-1.5 mb-10"></section>
+      <section id="waveform" class="w-full max-w-2xl h-40 flex items-center justify-center gap-1.5 mb-6"></section>
+
+      <p id="seg-progress" class="text-primary text-label-sm font-label-sm uppercase tracking-widest mb-4 hidden"></p>
 
       <p id="hint" class="text-on-surface-variant text-body-md text-center max-w-xs mb-12">
-        Gravando o áudio. Pode minimizar o app — no Android a gravação continua em segundo plano. A transcrição é gerada ao finalizar.
+        Gravando em blocos de 10 min — cada bloco é transcrito automaticamente durante a gravação. Pode minimizar o app; no Android continua em segundo plano.
       </p>
 
       <button id="stop" class="bg-[#ff0000] text-white px-12 py-4 rounded-lg font-bold uppercase tracking-widest flex items-center gap-3 active:scale-95 transition-transform shadow-[0_0_20px_rgba(255,0,0,0.4)]">
@@ -52,8 +78,8 @@ export async function render(root) {
     </main>
 
     <div id="overlay" class="fixed inset-0 bg-black/95 backdrop-blur-2xl z-[100] flex-col items-center justify-center hidden">
-      <span class="material-symbols-outlined text-primary text-6xl animate-pulse-red">cloud_upload</span>
-      <p id="overlay-text" class="text-primary font-label-sm uppercase tracking-widest mt-4">Enviando áudio...</p>
+      <span class="material-symbols-outlined text-primary text-6xl animate-pulse-red">auto_awesome</span>
+      <p id="overlay-text" class="text-primary font-label-sm uppercase tracking-widest mt-4">Finalizando...</p>
     </div>
   `;
 
@@ -82,21 +108,7 @@ export async function render(root) {
   }, 1000);
 
   const errorEl = root.querySelector('#error');
-  const showError = (msg) => {
-    errorEl.textContent = msg;
-    errorEl.classList.remove('hidden');
-  };
-
-  // --- Start capture ---
-  let started = false;
-  try {
-    await startRecording();
-    started = true;
-  } catch (e) {
-    clearInterval(wfInterval);
-    clearInterval(timerInterval);
-    showError(`Não foi possível iniciar a gravação: ${e.message}. Verifique a permissão de microfone.`);
-  }
+  const showError = (msg) => { errorEl.textContent = msg; errorEl.classList.remove('hidden'); };
 
   const overlay = root.querySelector('#overlay');
   const overlayText = root.querySelector('#overlay-text');
@@ -105,83 +117,158 @@ export async function render(root) {
     overlay.classList.remove('hidden');
     overlay.classList.add('flex');
   };
+  const segProgress = root.querySelector('#seg-progress');
+  const showProgress = () => {
+    if (transcribedCount + failedCount >= receivedCount && receivedCount === 0) return;
+    segProgress.textContent = `Transcritos ${transcribedCount}/${receivedCount} bloco(s)`
+      + (failedCount ? ` · ${failedCount} com erro` : '');
+    segProgress.classList.remove('hidden');
+  };
+
+  // --- Live transcription state ---
+  const providerCfg = providerSettings;
+  let meetingId = null;
+  const fullTranscript = [];
+  let offsetSec = 0;
+  let receivedCount = 0;      // segments handed to us
+  let transcribedCount = 0;   // segments transcribed OK
+  let failedCount = 0;        // segments that errored
+  const processed = new Set(); // segment indices already enqueued
+  const segErrors = [];
+  let queue = Promise.resolve(); // serializes per-segment work in arrival order
+
+  const handleSegment = async (seg) => {
+    let blob;
+    try {
+      blob = await seg.getBlob();
+    } catch (e) {
+      failedCount++; segErrors.push(`bloco ${seg.index}: leitura falhou`); showProgress(); return;
+    }
+    if (!blob || !blob.size) { failedCount++; showProgress(); return; }
+
+    // Persist the segment on-device (keep/open/delete) — best-effort.
+    try {
+      await saveAudioSegment(meetingId, {
+        native: !!seg.native, index: seg.index, filename: seg.filename,
+        mimeType: seg.mimeType, uri: seg.uri, path: seg.path, blob: seg.native ? undefined : blob,
+      });
+    } catch (_) { /* local persistence best-effort */ }
+
+    // Advance the meeting-wide timeline by this segment's real duration.
+    let dur = await audioDurationSec(blob);
+    if (!dur || !Number.isFinite(dur)) dur = seg.last ? 0 : SEGMENT_SECONDS;
+
+    try {
+      const segs = await transcribe(blob, seg.mimeType, providerCfg);
+      const shifted = shiftTranscript(segs, offsetSec);
+      fullTranscript.push(...shifted);
+      transcribedCount++;
+      try {
+        await updateMeeting(meetingId, { status: 'processing', transcription: fullTranscript.slice() });
+      } catch (_) { /* keep going */ }
+    } catch (e) {
+      failedCount++;
+      segErrors.push(`bloco ${seg.index}: ${String(e?.message || e).slice(0, 80)}`);
+    } finally {
+      offsetSec += dur;
+      showProgress();
+    }
+  };
+
+  const enqueueSegment = (seg) => {
+    if (processed.has(seg.index)) return;
+    processed.add(seg.index);
+    receivedCount++;
+    showProgress();
+    queue = queue.then(() => handleSegment(seg));
+  };
+
+  // --- Start capture ---
+  let started = false;
+  try {
+    const meeting = await createMeeting(root.querySelector('#title').value.trim() || defaultTitle);
+    meetingId = meeting.id;
+    await updateMeeting(meetingId, { status: 'recording' });
+    try {
+      setMeetingMeta(meetingId, {
+        provider: providerCfg.provider,
+        providerLabel: providerLabel(providerCfg.provider),
+        model: providerCfg.model || '',
+        language: providerCfg.language,
+        processedAt: new Date().toISOString(),
+      });
+    } catch (_) { /* best-effort */ }
+
+    await startRecording((seg) => enqueueSegment(seg));
+    started = true;
+  } catch (e) {
+    clearInterval(wfInterval);
+    clearInterval(timerInterval);
+    showError(`Não foi possível iniciar a gravação: ${e.message}. Verifique a permissão de microfone.`);
+  }
 
   const stopBtn = root.querySelector('#stop');
   stopBtn.addEventListener('click', async () => {
-    if (!started) {
-      navigate('#/');
-      return;
-    }
+    if (!started) { navigate('#/'); return; }
     stopBtn.disabled = true;
     clearInterval(wfInterval);
     clearInterval(timerInterval);
-    let meetingId = null;
+    showOverlay('Finalizando gravação...');
+
     try {
       const stopResult = await stopRecording();
-      showOverlay('Preparando áudio...');
-      const { blob, filename, mimeType } = await getRecordingBlob(stopResult);
 
-      const title = root.querySelector('#title').value.trim() || 'Reunião sem título';
-      const meeting = await createMeeting(title);
-      meetingId = meeting.id;
-
-      // Keep a device-local copy linked to this meeting (open / keep / delete).
-      try {
-        if (isNative) {
-          await saveAudioRef(meeting.id, {
-            native: true,
-            path: stopResult.path,
-            uri: stopResult.uri,
-            mimeType: stopResult.mimeType,
-            filename: stopResult.filename,
-            durationMs: stopResult.durationMs,
-          });
-        } else {
-          await saveAudioRef(meeting.id, { native: false, blob, mimeType, filename });
+      // Reconcile: make sure every segment the recorder reports gets processed,
+      // even if a live "recordingSegment" event was missed (native event race).
+      if (isNative && stopResult && Array.isArray(stopResult.segments)) {
+        for (const s of stopResult.segments) {
+          if (!processed.has(s.index)) {
+            enqueueSegment({
+              index: s.index, last: false, native: true,
+              uri: s.uri, path: s.path, filename: s.filename,
+              mimeType: stopResult.mimeType || 'audio/mp4',
+              getBlob: () => readSegmentBlob(s.uri || s.path),
+            });
+          }
         }
-      } catch (_) { /* local persistence is best-effort */ }
+      }
 
-      // Record which AI is processing this meeting (kept on device).
-      const durationMs = stopResult.durationMs || seconds * 1000;
-      try {
-        setMeetingMeta(meeting.id, {
-          provider: providerSettings.provider,
-          providerLabel: providerLabel(providerSettings.provider),
-          model: providerSettings.model || '',
-          language: providerSettings.language,
-          durationMs,
-          processedAt: new Date().toISOString(),
-        });
-      } catch (_) { /* best-effort */ }
+      showOverlay('Transcrevendo últimos blocos...');
+      await queue; // wait for all per-segment transcription to finish
 
-      await updateMeeting(meeting.id, { status: 'processing' });
+      const durationMs = (stopResult && stopResult.durationMs) || seconds * 1000;
+      try { setMeetingMeta(meetingId, { durationMs }); } catch (_) { /* noop */ }
 
-      // On-device AI: device -> provider directly (no backend / localhost).
-      overlayText.textContent = 'Transcrevendo com IA...';
-      let transcription;
-      try {
-        transcription = await transcribe(blob, mimeType, providerSettings);
-      } catch (transcribeErr) {
-        await updateMeeting(meeting.id, { status: 'failed', error: transcribeErr.message });
-        navigate(`#/meeting/${meeting.id}`);
+      // Pick up any title edited during the recording.
+      const editedTitle = root.querySelector('#title')?.value.trim();
+      if (editedTitle) { try { await updateMeeting(meetingId, { title: editedTitle }); } catch (_) { /* noop */ } }
+
+      if (!fullTranscript.length) {
+        const msg = segErrors.length ? segErrors.join(' | ') : 'Nenhum áudio transcrito.';
+        await updateMeeting(meetingId, { status: 'failed', error: msg });
+        navigate(`#/meeting/${meetingId}`);
         return;
       }
 
-      overlayText.textContent = 'Gerando ata...';
+      showOverlay('Gerando ata...');
       let minutes = null;
       try {
-        minutes = await generateMinutes(transcription, providerSettings);
+        minutes = await generateMinutes(fullTranscript, providerCfg);
       } catch (minutesErr) {
-        // Keep transcription even if minutes fail
-        await updateMeeting(meeting.id, { status: 'completed', transcription, minutes: null, error: `Ata falhou: ${minutesErr.message}` });
-        navigate(`#/meeting/${meeting.id}`);
+        await updateMeeting(meetingId, {
+          status: 'completed', transcription: fullTranscript, minutes: null,
+          error: `Ata falhou: ${minutesErr.message}`,
+        });
+        navigate(`#/meeting/${meetingId}`);
         return;
       }
 
-      await updateMeeting(meeting.id, { status: 'completed', transcription, minutes, error: null });
-      navigate(`#/meeting/${meeting.id}`);
+      const partialErr = failedCount ? `${failedCount} bloco(s) falharam: ${segErrors.join(' | ')}`.slice(0, 300) : null;
+      await updateMeeting(meetingId, {
+        status: 'completed', transcription: fullTranscript, minutes, error: partialErr,
+      });
+      navigate(`#/meeting/${meetingId}`);
     } catch (e) {
-      // Fallback for unexpected errors
       if (meetingId) {
         try { await updateMeeting(meetingId, { status: 'failed', error: e.message }); } catch (_) { /* noop */ }
         navigate(`#/meeting/${meetingId}`);

@@ -3,29 +3,59 @@
  *  - Inside Capacitor (Android): native Foreground Service recorder (background-safe).
  *  - In the browser: MediaRecorder fallback.
  *
- * stopRecording() always resolves to an object usable by getRecordingBlob().
+ * Both record into ~10-minute segments. startRecording(onSegment) invokes the
+ * callback with each finished segment as it closes, so the app can transcribe
+ * live. Segment payload (uniform across platforms):
+ *   { index, last, native, mimeType, filename, path?, uri?, getBlob() }
  */
 import { isNative } from '../config.js';
 import * as web from './web-recorder.js';
 import * as native from './native-recorder.js';
 
-export async function startRecording() {
-  return isNative ? native.start() : web.start();
+let nativeSegHandle = null;
+
+export async function startRecording(onSegment) {
+  if (isNative) {
+    nativeSegHandle = await native.addSegmentListener((ev) => {
+      onSegment({
+        index: ev.index,
+        last: ev.last,
+        native: true,
+        path: ev.path,
+        uri: ev.uri,
+        mimeType: ev.mimeType,
+        filename: ev.filename,
+        getBlob: () => native.readSegmentBlob(ev.uri || ev.path),
+      });
+    });
+    return native.start();
+  }
+  web.onSegment((seg) => {
+    onSegment({
+      index: seg.index,
+      last: seg.last,
+      native: false,
+      mimeType: seg.mimeType,
+      filename: seg.filename,
+      blob: seg.blob,
+      getBlob: async () => seg.blob,
+    });
+  });
+  return web.start();
 }
 
 export async function stopRecording() {
-  return isNative ? native.stop() : web.stop();
+  if (isNative) {
+    const r = await native.stop();
+    if (nativeSegHandle) {
+      try { await nativeSegHandle.remove(); } catch (_) { /* noop */ }
+      nativeSegHandle = null;
+    }
+    return r; // { segments:[{path,uri,index,filename}], mimeType, durationMs }
+  }
+  return web.stop(); // { mimeType, durationMs }
 }
 
 export async function isRecording() {
   return isNative ? native.isRecording() : web.isRecording();
-}
-
-/** Normalize the stop() result into { blob, filename, mimeType }. */
-export async function getRecordingBlob(result) {
-  if (result.blob) {
-    return { blob: result.blob, filename: result.filename, mimeType: result.mimeType };
-  }
-  const blob = await native.toBlob(result);
-  return { blob, filename: result.filename, mimeType: result.mimeType };
 }

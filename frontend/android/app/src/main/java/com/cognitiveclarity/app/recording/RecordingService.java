@@ -9,6 +9,8 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.media.MediaRecorder;
 import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.util.Log;
 
@@ -20,11 +22,19 @@ import com.cognitiveclarity.app.MainActivity;
 import java.io.File;
 
 /**
- * Foreground Service that records audio with MediaRecorder (AAC / .m4a).
+ * Foreground Service that records audio with MediaRecorder (AAC / .m4a),
+ * splitting a long meeting into fixed-length SEGMENTS.
  *
- * MediaRecorder is chosen over AudioRecord: it encodes to a compressed container
- * on the fly, which keeps memory flat over long meetings and yields a directly
- * uploadable .m4a file (no manual WAV/PCM encoding).
+ * Why segments: a 2-hour meeting is too large to load into the WebView as a
+ * single Blob (OOM) and its full transcription can exceed the model's per-request
+ * output limit. Recording into ~10-minute chunks keeps each file small and
+ * self-contained, so the JS layer can transcribe each one live, as soon as it
+ * closes, and stitch the results together.
+ *
+ * Rotation is done by stop()+start() of a fresh MediaRecorder on a dedicated
+ * worker thread. This costs a very short (~150 ms) gap at each 10-minute boundary
+ * — negligible for speech transcription — in exchange for being simple and
+ * robust across devices (no reliance on setNextOutputFile semantics).
  *
  * Runs in the foreground with a persistent notification so recording survives
  * the app being minimized or the screen turning off.
@@ -38,32 +48,96 @@ public class RecordingService extends Service {
     private static final int NOTIF_ID = 4711;
     private static final String TAG = "RecordingService";
 
+    /** Target segment length. Keep in sync with the JS timestamp-offset logic. */
+    private static final long SEGMENT_MS = 10 * 60 * 1000L; // 10 minutes
+
     private MediaRecorder recorder;
+    private HandlerThread worker;
+    private Handler workerHandler;
+
+    private long sessionTs;
+    private int segmentIndex;
+    private String currentSegmentPath;
+
+    private final Runnable rotateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!RecordingState.recording) return;
+            // Close the current segment (not the last) and immediately open the next.
+            finalizeCurrentSegment(false);
+            segmentIndex++;
+            boolean ok = startNewSegment();
+            if (ok && workerHandler != null) {
+                workerHandler.postDelayed(this, SEGMENT_MS);
+            }
+        }
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         createChannel();
+        worker = new HandlerThread("rec-worker");
+        worker.start();
+        workerHandler = new Handler(worker.getLooper());
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         final String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
-            stopRecording();
+            postStop();
             return START_NOT_STICKY;
         }
-        // Default / ACTION_START: go foreground first, then start capturing.
+        // Default / ACTION_START: go foreground first (must happen fast), then
+        // start capturing on the worker thread.
         startForegroundNotification();
-        startRecording();
+        postStart();
         return START_STICKY;
     }
 
-    private void startRecording() {
+    private void postStart() {
+        if (workerHandler == null) return;
+        workerHandler.post(() -> {
+            RecordingState.resetForNewSession();
+            sessionTs = System.currentTimeMillis();
+            segmentIndex = 0;
+            boolean ok = startNewSegment();
+            if (ok) {
+                RecordingState.recording = true;
+                RecordingState.startedAt = System.currentTimeMillis();
+                workerHandler.postDelayed(rotateRunnable, SEGMENT_MS);
+                Log.i(TAG, "Recording started (segmented) -> " + currentSegmentPath);
+            } else {
+                stopForegroundAndSelf();
+            }
+        });
+    }
+
+    private void postStop() {
+        if (workerHandler == null) {
+            stopForegroundAndSelf();
+            return;
+        }
+        workerHandler.post(() -> {
+            workerHandler.removeCallbacks(rotateRunnable);
+            if (RecordingState.recording) {
+                finalizeCurrentSegment(true); // emit the last segment
+            }
+            RecordingState.recording = false;
+            RecordingState.startedAt = 0L;
+            RecordingState.currentPath = null;
+            Log.i(TAG, "Recording stopped. Segments: " + RecordingState.segments.size());
+            stopForegroundAndSelf();
+        });
+    }
+
+    /** Create + start a new MediaRecorder writing the next segment file. */
+    private boolean startNewSegment() {
         try {
             File dir = new File(getExternalFilesDir(null), "recordings");
             if (!dir.exists()) dir.mkdirs();
-            File out = new File(dir, "recording-" + System.currentTimeMillis() + ".m4a");
+            File out = new File(dir, "recording-" + sessionTs + "-seg" + segmentIndex + ".m4a");
 
             recorder = (Build.VERSION.SDK_INT >= 31)
                     ? new MediaRecorder(this)
@@ -71,50 +145,54 @@ public class RecordingService extends Service {
             recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
             recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
-            recorder.setAudioEncodingBitRate(128000);
-            recorder.setAudioSamplingRate(44100);
+            // Speech-optimized: mono 16 kHz @ 48 kbps (~0.36 MB/min, ~3.6 MB per
+            // 10-min segment). 16 kHz captures the full speech band (Nyquist 8 kHz)
+            // — ASR engines resample to 16 kHz anyway. Mono halves size with no
+            // loss for voice; 48 kbps improves multi-speaker diarization.
+            recorder.setAudioChannels(1);
+            recorder.setAudioEncodingBitRate(48000);
+            recorder.setAudioSamplingRate(16000);
             recorder.setOutputFile(out.getAbsolutePath());
             recorder.prepare();
             recorder.start();
 
-            RecordingState.recording = true;
-            RecordingState.startedAt = System.currentTimeMillis();
-            RecordingState.currentPath = out.getAbsolutePath();
+            currentSegmentPath = out.getAbsolutePath();
+            RecordingState.currentPath = currentSegmentPath;
             RecordingState.error = null;
-            Log.i(TAG, "Recording started -> " + out.getAbsolutePath());
+            return true;
         } catch (Exception e) {
-            Log.e(TAG, "start failed", e);
+            Log.e(TAG, "startNewSegment failed", e);
             RecordingState.error = e.getMessage() != null ? e.getMessage() : "start failed";
             RecordingState.recording = false;
             safeReleaseRecorder();
-            stopForegroundAndSelf();
+            return false;
         }
     }
 
-    private void stopRecording() {
+    /** Stop + release the current recorder and report its file as a finished segment. */
+    private void finalizeCurrentSegment(boolean last) {
+        String path = currentSegmentPath;
+        int index = segmentIndex;
         try {
             if (recorder != null) {
                 try {
                     recorder.stop();
                 } catch (RuntimeException stopEx) {
-                    // stop() throws if it was started but no valid data was captured.
+                    // stop() throws if started with no valid data captured yet.
                     Log.w(TAG, "recorder.stop() runtime issue", stopEx);
                 }
                 recorder.release();
                 recorder = null;
             }
-            if (RecordingState.currentPath != null) {
-                RecordingState.lastPath = RecordingState.currentPath;
-            }
-            Log.i(TAG, "Recording stopped -> " + RecordingState.lastPath);
         } catch (Exception e) {
-            Log.e(TAG, "stop failed", e);
+            Log.e(TAG, "finalizeCurrentSegment failed", e);
             RecordingState.error = e.getMessage();
         } finally {
-            RecordingState.recording = false;
-            RecordingState.startedAt = 0L;
+            currentSegmentPath = null;
             RecordingState.currentPath = null;
-            stopForegroundAndSelf();
+            if (path != null) {
+                RecordingState.reportSegment(path, index, last);
+            }
         }
     }
 
@@ -192,6 +270,11 @@ public class RecordingService extends Service {
     public void onDestroy() {
         safeReleaseRecorder();
         RecordingState.recording = false;
+        if (worker != null) {
+            worker.quitSafely();
+            worker = null;
+            workerHandler = null;
+        }
         super.onDestroy();
     }
 }
