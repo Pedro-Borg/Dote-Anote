@@ -1,7 +1,7 @@
 /** Settings — Artificial Intelligence + Storage. Full-local: no backend/server. */
 import { topBar, bottomNav, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
-import { testTranscription } from '../api.js';
+import { testTranscription, listModels } from '../api.js';
 import { getRetention, setRetention, RETENTION_KEEP, RETENTION_DELETE } from '../storage/localFiles.js';
 import {
   getProviderSettings, setProviderSettings,
@@ -63,8 +63,17 @@ export async function render(root) {
           </div>
         </div>
 
-        ${field('ai-baseurl', 'Base URL <span class="opacity-60 normal-case font-normal">(opcional)</span>', prov.baseUrl, 'https://api.openai.com', 'url', 'inputmode="url" autocomplete="off"')}
-        ${field('ai-model', 'Model <span class="opacity-60 normal-case font-normal">(opcional)</span>', prov.model, MODEL_PLACEHOLDER[prov.provider] || '', 'text', 'autocomplete="off"')}
+        <div id="ai-baseurl-row" class="${prov.provider === PROVIDER_CUSTOM ? '' : 'hidden'}">
+          ${field('ai-baseurl', 'Base URL <span class="opacity-60 normal-case font-normal">(endpoint OpenAI-compatível)</span>', prov.baseUrl, 'https://seu-endpoint (sem /v1)', 'url', 'inputmode="url" autocomplete="off"')}
+        </div>
+
+        <div>
+          <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Model <span id="ai-model-status" class="opacity-60 normal-case font-normal">(opcional)</span></label>
+          <select id="ai-model-select" class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-body-md text-on-surface hidden"></select>
+          <input id="ai-model" type="text" value="${esc(prov.model)}" placeholder="${esc(MODEL_PLACEHOLDER[prov.provider] || '')}" autocomplete="off"
+            class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-code-md text-on-surface" />
+          <p id="ai-model-hint" class="text-label-sm font-label-sm text-on-secondary-container mt-2 hidden"></p>
+        </div>
 
         <div>
           <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Temperature <span id="ai-temp-val" class="text-primary">${prov.temperature.toFixed(1)}</span></label>
@@ -131,7 +140,11 @@ export async function render(root) {
   const aiProvider = root.querySelector('#ai-provider');
   const aiKey = root.querySelector('#ai-key');
   const aiBaseUrl = root.querySelector('#ai-baseurl');
+  const aiBaseUrlRow = root.querySelector('#ai-baseurl-row');
   const aiModel = root.querySelector('#ai-model');
+  const aiModelSelect = root.querySelector('#ai-model-select');
+  const aiModelStatus = root.querySelector('#ai-model-status');
+  const aiModelHint = root.querySelector('#ai-model-hint');
   const aiTemp = root.querySelector('#ai-temp');
   const aiTempVal = root.querySelector('#ai-temp-val');
   const aiLang = root.querySelector('#ai-lang');
@@ -148,10 +161,94 @@ export async function render(root) {
   });
 
   aiTemp.addEventListener('input', () => { aiTempVal.textContent = parseFloat(aiTemp.value).toFixed(1); });
+
+  // --- Model dropdown: auto-populated once the API key is recognized ---
+  const OTHER = '__other__';
+  let modelReqSeq = 0; // guards against out-of-order async responses
+
+  const showModelManual = (hint) => {
+    aiModelSelect.classList.add('hidden');
+    aiModel.classList.remove('hidden');
+    if (hint) { aiModelHint.textContent = hint; aiModelHint.classList.remove('hidden'); }
+    else aiModelHint.classList.add('hidden');
+  };
+
+  const populateModels = (models) => {
+    const saved = aiModel.value.trim();
+    const inList = saved && models.includes(saved);
+    const opts = models.map((m) => `<option value="${esc(m)}" ${m === saved ? 'selected' : ''}>${esc(m)}</option>`);
+    opts.push(`<option value="${OTHER}" ${saved && !inList ? 'selected' : ''}>✎ Outro (digitar manualmente)…</option>`);
+    aiModelSelect.innerHTML = opts.join('');
+    aiModelSelect.classList.remove('hidden');
+    aiModelHint.classList.add('hidden');
+    if (saved && !inList) {
+      // A previously-saved custom model that isn't in the list -> keep manual field.
+      aiModel.classList.remove('hidden');
+    } else {
+      if (!saved) aiModel.value = aiModelSelect.value; // adopt the first model
+      aiModel.classList.add('hidden');
+    }
+  };
+
+  const loadModels = async () => {
+    const cfg = aiForm();
+    if (!cfg.apiKey) { showModelManual(); aiModelStatus.textContent = '(opcional)'; return; }
+    if (cfg.provider === PROVIDER_CUSTOM && !cfg.baseUrl) {
+      showModelManual('Informe a Base URL para listar modelos.');
+      aiModelStatus.textContent = '(opcional)';
+      return;
+    }
+    const seq = ++modelReqSeq;
+    aiModelStatus.textContent = '(carregando modelos…)';
+    try {
+      const models = await listModels(cfg);
+      if (seq !== modelReqSeq) return; // a newer request superseded this one
+      if (!models.length) {
+        showModelManual('Nenhum modelo retornado — digite manualmente.');
+        aiModelStatus.textContent = '(opcional)';
+        return;
+      }
+      populateModels(models);
+      aiModelStatus.textContent = `(${models.length} modelo${models.length > 1 ? 's' : ''})`;
+    } catch (e) {
+      if (seq !== modelReqSeq) return;
+      showModelManual('Não foi possível listar modelos — digite manualmente.');
+      aiModelStatus.textContent = '(opcional)';
+    }
+  };
+
+  aiModelSelect.addEventListener('change', () => {
+    if (aiModelSelect.value === OTHER) {
+      aiModel.classList.remove('hidden');
+      aiModel.value = '';
+      aiModel.focus();
+    } else {
+      aiModel.value = aiModelSelect.value;
+      aiModel.classList.add('hidden');
+    }
+  });
+
+  let keyDebounce;
+  aiKey.addEventListener('input', () => {
+    clearTimeout(keyDebounce);
+    keyDebounce = setTimeout(loadModels, 700);
+  });
+  aiBaseUrl.addEventListener('change', loadModels);
+
   aiProvider.addEventListener('change', () => {
     aiModel.placeholder = MODEL_PLACEHOLDER[aiProvider.value] || '';
-    aiBaseUrl.placeholder = aiProvider.value === PROVIDER_CUSTOM ? 'https://seu-endpoint/v1 (obrigatório)' : (aiProvider.value === 'claude' ? 'https://api.anthropic.com' : 'https://api.openai.com');
+    // Base URL only applies to Custom; hide it for providers with a fixed endpoint.
+    const isCustom = aiProvider.value === PROVIDER_CUSTOM;
+    aiBaseUrlRow.classList.toggle('hidden', !isCustom);
+    if (isCustom) aiBaseUrl.placeholder = 'https://seu-endpoint (sem /v1)';
+    // Provider changed -> old model list is stale.
+    aiModelSelect.classList.add('hidden');
+    aiModel.classList.remove('hidden');
+    loadModels();
   });
+
+  // Auto-load models on entry if a key is already saved.
+  if (prov.apiKey) loadModels();
 
   root.querySelector('#ai-reveal').addEventListener('click', () => {
     const icon = root.querySelector('#ai-reveal .material-symbols-outlined');
@@ -171,6 +268,7 @@ export async function render(root) {
     try {
       const res = await testTranscription(aiForm());
       aiShow(`Conexão OK (${res.provider}).`, true);
+      loadModels(); // refresh the model dropdown now that the key is confirmed
     } catch (e) {
       aiShow(`Falha: ${e.message}`, false);
     }
