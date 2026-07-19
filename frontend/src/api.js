@@ -8,18 +8,38 @@ import {
   getMeeting as storeGet,
   listMeetings as storeList,
   updateMeeting as storeUpdate,
+  deleteMeeting as storeDelete,
 } from './storage/meetingStore.js';
-import { ping } from './ai/localAI.js';
+import { ping, listModels as aiListModels } from './ai/localAI.js';
+import { purgeAudio } from './storage/localFiles.js';
+import { removeMeetingMeta } from './storage/meetingMeta.js';
 
 export const createMeeting = storeCreate;
 export const getMeeting = storeGet;
 export const listMeetings = storeList;
 export const updateMeeting = storeUpdate;
+export const deleteMeeting = storeDelete;
+
+/**
+ * Delete a meeting completely: device audio (all segments) + client metadata +
+ * the meeting record itself. Audio/meta removal is best-effort so a missing file
+ * never blocks deleting the record.
+ */
+export async function removeMeeting(id) {
+  try { await purgeAudio(id); } catch (_) { /* best-effort */ }
+  try { removeMeetingMeta(id); } catch (_) { /* best-effort */ }
+  await storeDelete(id);
+}
 
 /** Validate a provider config directly against the provider (no backend). */
 export async function testTranscription(cfg) {
   await ping(cfg);
   return { ok: true, provider: cfg.provider };
+}
+
+/** List the provider's available models for a valid key (no backend). */
+export async function listModels(cfg) {
+  return aiListModels(cfg);
 }
 
 /** Process audio via backend (for large files >150MB). */
