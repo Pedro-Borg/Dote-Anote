@@ -28,6 +28,24 @@ function guessMime(name) {
   return map[ext] || 'audio/mp4';
 }
 
+/** Best-effort duration of an audio file, in seconds (0 if unknown). */
+function audioDurationSec(file) {
+  return new Promise((resolve) => {
+    try {
+      const url = URL.createObjectURL(file);
+      const a = new Audio();
+      a.preload = 'metadata';
+      a.onloadedmetadata = () => {
+        const d = a.duration;
+        URL.revokeObjectURL(url);
+        resolve(Number.isFinite(d) && d > 0 ? d : 0);
+      };
+      a.onerror = () => { URL.revokeObjectURL(url); resolve(0); };
+      a.src = url;
+    } catch (_) { resolve(0); }
+  });
+}
+
 /**
  * @param {File|Blob} file  the picked audio file
  * @param {object} sttCfg   transcription (audio -> text) provider settings
@@ -64,8 +82,21 @@ export async function importAudioFile(file, sttCfg, ataCfg, onStatus = () => {})
   // immediately; the detail screen fills in live via its 3s status poll.
   const done = (async () => {
     try {
-      if (file.size > SEGMENT_THRESHOLD) {
-        await transcribeSegmented(id, file, mimeType, sttCfg, ataCfg, onStatus);
+      // Segment on EITHER size or duration: a long meeting can be a small file
+      // (compressed mp3/m4a) and would otherwise be sent as one block — which
+      // truncates long transcriptions and skips the timeline stitching.
+      const durationSec = await audioDurationSec(file);
+      const longBySize = file.size > SEGMENT_THRESHOLD;
+      const longByDuration = durationSec > SEGMENT_SECONDS; // > ~10 min
+      if (longBySize || longByDuration) {
+        try {
+          await transcribeSegmented(id, file, mimeType, sttCfg, ataCfg, onStatus);
+        } catch (segErr) {
+          // ffmpeg.wasm can fail on some devices; fall back to a single request
+          // so the import still yields a transcription instead of hard-failing.
+          onStatus('Divisão indisponível — transcrevendo o arquivo inteiro...');
+          await transcribeSingle(id, file, mimeType, sttCfg, ataCfg, onStatus);
+        }
       } else {
         await transcribeSingle(id, file, mimeType, sttCfg, ataCfg, onStatus);
       }
