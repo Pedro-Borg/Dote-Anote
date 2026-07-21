@@ -225,14 +225,16 @@ export async function render(root) {
     const ov = root.querySelector('#import-overlay');
     const ovText = root.querySelector('#import-overlay-text');
     ov.classList.remove('hidden'); ov.classList.add('flex');
-    ovText.textContent = 'Enviando áudio...';
+    ovText.textContent = 'Preparando áudio...';
     try {
-      const id = await importAudioFile(file, cfg, (s) => { ovText.textContent = s; });
+      // Returns as soon as the meeting exists; transcription runs in the
+      // background. Jump to the detail screen, which fills in live.
+      const { id } = await importAudioFile(file, cfg, (s) => { ovText.textContent = s; });
       navigate(`#/meeting/${id}`);
     } catch (e) {
-      ov.classList.add('hidden'); ov.classList.remove('flex');
       window.alert(`Falha ao importar: ${e.message}`);
     } finally {
+      ov.classList.add('hidden'); ov.classList.remove('flex');
       importInput.value = '';
     }
   });

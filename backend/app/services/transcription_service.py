@@ -30,21 +30,32 @@ from .audio_service import mime_for
 
 PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
+PROVIDER_GROQ = "groq"
 PROVIDER_CLAUDE = "claude"
 PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_CUSTOM = "custom"
 
 VALID_PROVIDERS = {
-    PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_CLAUDE, PROVIDER_OPENROUTER, PROVIDER_CUSTOM,
+    PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_GROQ, PROVIDER_CLAUDE, PROVIDER_OPENROUTER, PROVIDER_CUSTOM,
 }
 
 # Providers that use the OpenAI-compatible /v1/chat/completions protocol for minutes.
-_OPENAI_COMPATIBLE = {PROVIDER_OPENAI, PROVIDER_OPENROUTER, PROVIDER_CUSTOM}
+_OPENAI_COMPATIBLE = {PROVIDER_OPENAI, PROVIDER_GROQ, PROVIDER_OPENROUTER, PROVIDER_CUSTOM}
+
+# Providers that transcribe audio via the OpenAI-compatible Whisper endpoint.
+_WHISPER_PROVIDERS = {PROVIDER_OPENAI, PROVIDER_GROQ, PROVIDER_CUSTOM}
 
 _DEFAULT_BASE = {
     PROVIDER_OPENAI: "https://api.openai.com",
+    PROVIDER_GROQ: "https://api.groq.com/openai",
     PROVIDER_CLAUDE: "https://api.anthropic.com",
     PROVIDER_OPENROUTER: "https://openrouter.ai/api",
+}
+
+# Default speech-to-text model per Whisper provider.
+_STT_MODEL = {
+    PROVIDER_GROQ: "whisper-large-v3-turbo",
+    PROVIDER_OPENAI: "whisper-1",
 }
 _HTTP_TIMEOUT = 180
 
@@ -98,14 +109,14 @@ def transcribe(audio_file: str, extension: str, cfg: ProviderConfig) -> list[dic
             api_key=cfg.api_key or None, model=cfg.model or None,
             temperature=cfg.temperature, language=cfg.language,
         )
-    if cfg.provider in (PROVIDER_OPENAI, PROVIDER_CUSTOM):
+    if cfg.provider in _WHISPER_PROVIDERS:
         return _openai_transcribe(audio_file, extension, cfg)
     if cfg.provider in (PROVIDER_CLAUDE, PROVIDER_OPENROUTER):
         name = "Claude (Anthropic)" if cfg.provider == PROVIDER_CLAUDE else "OpenRouter"
         raise TranscriptionError(
-            f"{name} does not support audio transcription. Choose Google Gemini or "
-            "OpenAI for transcription (this provider can still generate minutes from "
-            "an existing transcription)."
+            f"{name} does not support audio transcription via this backend. Choose "
+            "Gemini, Groq or OpenAI for transcription (this provider can still generate "
+            "minutes from an existing transcription)."
         )
     raise TranscriptionError(f"Unknown provider: {cfg.provider}")
 
@@ -164,15 +175,15 @@ def ping(cfg: ProviderConfig) -> None:
 # ---------------------------------------------------------------------------
 def _openai_transcribe(audio_file: str, extension: str, cfg: ProviderConfig) -> list[dict[str, Any]]:
     if not cfg.api_key:
-        raise TranscriptionError("API Key is required for the OpenAI/Custom provider.")
+        raise TranscriptionError("API Key is required for the OpenAI/Groq/Custom provider.")
     path = Path(audio_file)
     if not path.exists():
         raise TranscriptionError(f"Audio file not found: {audio_file}")
 
     url = f"{cfg.resolved_base()}/v1/audio/transcriptions"
-    # A single "model" field is reused for the chat/minutes step; audio uses a
-    # dedicated speech-to-text model (whisper-1 is broadly available).
-    stt_model = "whisper-1"
+    # cfg.model drives the chat/minutes step; audio uses a dedicated speech-to-text
+    # model per provider (Groq: whisper-large-v3-turbo; OpenAI: whisper-1).
+    stt_model = _STT_MODEL.get(cfg.provider) or cfg.model or "whisper-1"
     resp = _http_multipart(
         url,
         {"Authorization": f"Bearer {cfg.api_key}"},

@@ -91,7 +91,7 @@ class ProviderSettingsIn(BaseModel):
     All fields optional; when absent the backend falls back to its Gemini .env
     configuration (original behaviour). The api_key is never logged or persisted.
     """
-    provider: Optional[str] = None  # gemini | openai | claude | openrouter | custom
+    provider: Optional[str] = None  # gemini | openai | groq | claude | openrouter | custom
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     model: Optional[str] = None

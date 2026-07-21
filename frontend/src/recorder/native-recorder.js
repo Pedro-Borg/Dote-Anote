@@ -46,6 +46,14 @@ export async function addSegmentListener(cb) {
   }));
 }
 
+/**
+ * Subscribe to live mic level events (0..1), emitted by the service from
+ * MediaRecorder.getMaxAmplitude(). Returns a handle with .remove().
+ */
+export async function subscribeAmplitude(cb) {
+  return Recording.addListener('recordingAmplitude', (ev) => cb(Number(ev.level) || 0));
+}
+
 export async function isRecording() {
   const s = await Recording.getRecordingStatus();
   return !!s.recording;

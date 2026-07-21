@@ -32,6 +32,13 @@ public final class RecordingState {
         void onSegment(String path, int index, boolean last);
     }
 
+    /** Set by the plugin; invoked periodically with the live mic level (0..1). */
+    public static volatile AmplitudeCallback amplitudeCallback;
+
+    public interface AmplitudeCallback {
+        void onAmplitude(double level);
+    }
+
     private RecordingState() {}
 
     public static long durationMs() {

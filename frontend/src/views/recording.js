@@ -3,7 +3,7 @@
  *  truncation). Reuses the "Gravando..." mockup (timer + waveform). */
 import { topBar, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
-import { startRecording, stopRecording } from '../recorder/index.js';
+import { startRecording, stopRecording, subscribeLevel, unsubscribeLevel } from '../recorder/index.js';
 import { readSegmentBlob } from '../recorder/native-recorder.js';
 import { createMeeting, updateMeeting } from '../api.js';
 import { isNative } from '../config.js';
@@ -83,19 +83,29 @@ export async function render(root) {
     </div>
   `;
 
-  // --- Waveform bars ---
+  // --- Waveform bars (driven by the REAL mic level, not random) ---
   const wf = root.querySelector('#waveform');
   const bars = [];
-  for (let i = 0; i < 45; i++) {
+  const BAR_COUNT = 45;
+  for (let i = 0; i < BAR_COUNT; i++) {
     const b = document.createElement('div');
-    b.className = 'waveform-bar w-1 bg-primary rounded-full shadow-[0_0_8px_rgba(255,0,0,0.4)]';
-    b.style.height = `${Math.floor(Math.random() * 80) + 10}%`;
+    b.className = 'waveform-bar w-1 bg-primary rounded-full shadow-[0_0_8px_rgba(255,0,0,0.4)] transition-[height] duration-75';
+    b.style.height = '4%';
     wf.appendChild(b);
     bars.push(b);
   }
+  // Scrolling level history: newest mic level enters at the right each tick, so
+  // the waveform actually reacts to the voice instead of animating at random.
+  const levels = new Array(BAR_COUNT).fill(0.04);
+  let currentLevel = 0;
+  subscribeLevel((lv) => { currentLevel = Number.isFinite(lv) ? lv : 0; });
   const wfInterval = setInterval(() => {
-    bars.forEach((b) => (b.style.height = `${Math.floor(Math.random() * 90) + 5}%`));
-  }, 120);
+    levels.push(currentLevel);
+    levels.shift();
+    for (let i = 0; i < BAR_COUNT; i++) {
+      bars[i].style.height = `${Math.max(4, Math.min(100, Math.round(levels[i] * 100)))}%`;
+    }
+  }, 60);
 
   // --- Timer ---
   let seconds = 0;
@@ -204,6 +214,7 @@ export async function render(root) {
   } catch (e) {
     clearInterval(wfInterval);
     clearInterval(timerInterval);
+    unsubscribeLevel();
     showError(`Não foi possível iniciar a gravação: ${e.message}. Verifique a permissão de microfone.`);
   }
 
@@ -213,6 +224,7 @@ export async function render(root) {
     stopBtn.disabled = true;
     clearInterval(wfInterval);
     clearInterval(timerInterval);
+    unsubscribeLevel();
     showOverlay('Finalizando gravação...');
 
     try {
@@ -284,5 +296,6 @@ export async function render(root) {
   return () => {
     clearInterval(wfInterval);
     clearInterval(timerInterval);
+    unsubscribeLevel();
   };
 }

@@ -9,6 +9,7 @@ const KEY = 'dote_provider_settings';
 
 export const PROVIDER_GEMINI = 'gemini';
 export const PROVIDER_OPENAI = 'openai';
+export const PROVIDER_GROQ = 'groq';
 export const PROVIDER_CLAUDE = 'claude';
 export const PROVIDER_OPENROUTER = 'openrouter';
 export const PROVIDER_CUSTOM = 'custom';
@@ -16,10 +17,28 @@ export const PROVIDER_CUSTOM = 'custom';
 export const PROVIDERS = [
   { id: PROVIDER_GEMINI, label: 'Google Gemini' },
   { id: PROVIDER_OPENAI, label: 'OpenAI GPT' },
+  { id: PROVIDER_GROQ, label: 'Groq (Whisper)' },
   { id: PROVIDER_CLAUDE, label: 'Claude' },
   { id: PROVIDER_OPENROUTER, label: 'OpenRouter' },
   { id: PROVIDER_CUSTOM, label: 'Custom API' },
 ];
+
+/**
+ * Providers able to transcribe audio (speech -> text) on-device. Everyone
+ * except Claude, which has no audio input and can only generate the minutes
+ * from an existing transcription.
+ *   - gemini             : native audio in generateContent
+ *   - openai/groq/custom : Whisper via /v1/audio/transcriptions (multipart)
+ *   - openrouter         : audio-capable chat model via input_audio
+ */
+export const STT_PROVIDERS = new Set([
+  PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_GROQ, PROVIDER_OPENROUTER, PROVIDER_CUSTOM,
+]);
+
+/** True when the provider can transcribe audio itself. */
+export function canTranscribe(provider) {
+  return STT_PROVIDERS.has(provider);
+}
 
 export const LANGUAGES = [
   { id: 'auto', label: 'Automático' },

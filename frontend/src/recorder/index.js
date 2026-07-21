@@ -59,3 +59,27 @@ export async function stopRecording() {
 export async function isRecording() {
   return isNative ? native.isRecording() : web.isRecording();
 }
+
+// --- Live mic level (0..1) for the waveform UI ------------------------------
+let levelHandle = null;
+
+/**
+ * Subscribe to real-time mic levels (0..1). Native pushes amplitude events from
+ * the Foreground Service; web taps the mic stream with an AnalyserNode. Safe to
+ * call right after startRecording().
+ */
+export function subscribeLevel(cb) {
+  if (isNative) {
+    native.subscribeAmplitude(cb).then((h) => { levelHandle = h; }).catch(() => { /* optional */ });
+    return;
+  }
+  web.subscribeLevel(cb);
+}
+
+export function unsubscribeLevel() {
+  if (isNative) {
+    if (levelHandle) { try { levelHandle.remove(); } catch (_) { /* noop */ } levelHandle = null; }
+    return;
+  }
+  web.unsubscribeLevel();
+}

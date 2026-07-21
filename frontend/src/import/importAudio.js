@@ -15,6 +15,9 @@ import { segmentAudioFile } from './ffmpegSegment.js';
 // Files at/under this size go inline (one request). Larger files are segmented.
 const SEGMENT_THRESHOLD = 15 * 1024 * 1024; // 15 MB
 const SEGMENT_SECONDS = 10 * 60;            // must match ffmpegSegment segment_time
+// How many chunk transcriptions run at once. Kept low to stay under the
+// provider's requests-per-minute limit while still cutting wall-clock ~3x.
+const CONCURRENCY = 3;
 
 function guessMime(name) {
   const ext = (name || '').toLowerCase().split('.').pop();
@@ -29,7 +32,9 @@ function guessMime(name) {
  * @param {File|Blob} file  the picked audio file
  * @param {object} cfg      provider settings
  * @param {(status:string)=>void} onStatus  progress callback
- * @returns {Promise<string>} the created meeting id (status completed|failed)
+ * @returns {Promise<{id:string, done:Promise<void>}>} the created meeting id
+ *          (available immediately) plus a promise that settles when the
+ *          detached transcription finishes.
  */
 export async function importAudioFile(file, cfg, onStatus = () => {}) {
   const rawName = file.name || 'Áudio importado';
@@ -51,16 +56,21 @@ export async function importAudioFile(file, cfg, onStatus = () => {}) {
 
   await updateMeeting(id, { status: 'processing' });
 
-  try {
-    if (file.size > SEGMENT_THRESHOLD) {
-      await transcribeSegmented(id, file, mimeType, cfg, onStatus);
-    } else {
-      await transcribeSingle(id, file, mimeType, cfg, onStatus);
+  // Run the heavy transcription detached so the caller can navigate away
+  // immediately; the detail screen fills in live via its 3s status poll.
+  const done = (async () => {
+    try {
+      if (file.size > SEGMENT_THRESHOLD) {
+        await transcribeSegmented(id, file, mimeType, cfg, onStatus);
+      } else {
+        await transcribeSingle(id, file, mimeType, cfg, onStatus);
+      }
+    } catch (e) {
+      await updateMeeting(id, { status: 'failed', error: String(e?.message || e).slice(0, 200) });
     }
-  } catch (e) {
-    await updateMeeting(id, { status: 'failed', error: String(e?.message || e).slice(0, 200) });
-  }
-  return id;
+  })();
+
+  return { id, done };
 }
 
 /** Small file: one inline transcription. */
@@ -83,7 +93,7 @@ async function transcribeSingle(id, file, mimeType, cfg, onStatus) {
   await updateMeeting(id, { status: 'completed', transcription, minutes, error: null });
 }
 
-/** Large file: split on-device, transcribe each chunk, stitch timeline. */
+/** Large file: split on-device, transcribe chunks in parallel, stitch timeline. */
 async function transcribeSegmented(id, file, mimeType, cfg, onStatus) {
   const segs = await segmentAudioFile(file, {
     segmentSec: SEGMENT_SECONDS,
@@ -91,31 +101,44 @@ async function transcribeSegmented(id, file, mimeType, cfg, onStatus) {
     onProgress: (r) => onStatus(`Dividindo o áudio... ${Math.round(r * 100)}%`),
   });
 
-  const fullTranscript = [];
-  const errors = [];
   const n = segs.length;
+  const parts = new Array(n).fill(null); // per-index transcript arrays (kept in order)
+  const errors = [];
+  let done = 0;
 
-  for (let i = 0; i < n; i++) {
-    const seg = segs[i];
-    // Persist the chunk on-device for playback/export.
-    try {
-      await saveAudioSegment(id, {
-        native: false, index: seg.index, filename: seg.filename, mimeType: seg.mimeType, blob: seg.blob,
-      });
-    } catch (_) { /* best-effort */ }
+  // Persist every chunk on-device for playback/export (best-effort, concurrent).
+  await Promise.all(segs.map((seg) => saveAudioSegment(id, {
+    native: false, index: seg.index, filename: seg.filename, mimeType: seg.mimeType, blob: seg.blob,
+  }).catch(() => { /* best-effort */ })));
 
-    onStatus(`Transcrevendo bloco ${i + 1}/${n}...`);
+  onStatus(`Transcrevendo ${n} blocos...`);
+  // parts is index-ordered, so flattening always yields a correct timeline even
+  // while chunks finish out of order.
+  const stitch = () => parts.flatMap((p) => p || []);
+
+  async function runOne(seg) {
     try {
       const part = await transcribe(seg.blob, seg.mimeType, cfg);
-      const shifted = shiftTranscript(part, seg.index * SEGMENT_SECONDS);
-      fullTranscript.push(...shifted);
-      // Incremental save so the detail screen fills in live.
-      try { await updateMeeting(id, { status: 'processing', transcription: fullTranscript.slice() }); } catch (_) { /* noop */ }
+      parts[seg.index] = shiftTranscript(part, seg.index * SEGMENT_SECONDS);
     } catch (e) {
-      errors.push(`bloco ${i + 1}: ${String(e?.message || e).slice(0, 80)}`);
+      parts[seg.index] = [];
+      errors.push(`bloco ${seg.index + 1}: ${String(e?.message || e).slice(0, 80)}`);
+    } finally {
+      done++;
+      onStatus(`Transcrevendo... ${done}/${n} blocos`);
+      // Incremental, ordered save so the detail screen fills in live.
+      try { await updateMeeting(id, { status: 'processing', transcription: stitch() }); } catch (_) { /* noop */ }
     }
   }
 
+  // Bounded-concurrency pool: CONCURRENCY workers drain a shared queue.
+  const queue = segs.slice();
+  const runners = Array.from({ length: Math.min(CONCURRENCY, n) }, async () => {
+    while (queue.length) await runOne(queue.shift());
+  });
+  await Promise.all(runners);
+
+  const fullTranscript = stitch();
   if (!fullTranscript.length) {
     throw new Error(errors.length ? errors.join(' | ') : 'Nenhum bloco transcrito.');
   }

@@ -56,6 +56,12 @@ public class RecordingPlugin extends Plugin {
             ev.put("mimeType", "audio/mp4");
             notifyListeners("recordingSegment", ev);
         };
+        // Forward the live mic level (0..1) for the waveform UI.
+        RecordingState.amplitudeCallback = (level) -> {
+            JSObject ev = new JSObject();
+            ev.put("level", level);
+            notifyListeners("recordingAmplitude", ev);
+        };
     }
 
     @PluginMethod

@@ -5,15 +5,26 @@ import { testTranscription, listModels } from '../api.js';
 import { getRetention, setRetention, RETENTION_KEEP, RETENTION_DELETE } from '../storage/localFiles.js';
 import {
   getProviderSettings, setProviderSettings,
-  PROVIDERS, PROVIDER_CUSTOM, LANGUAGES,
+  PROVIDERS, PROVIDER_CUSTOM, LANGUAGES, canTranscribe,
 } from '../storage/providerSettings.js';
 
 const MODEL_PLACEHOLDER = {
   gemini: 'gemini-2.5-flash',
   openai: 'gpt-4o-mini',
+  groq: 'llama-3.3-70b-versatile',
   claude: 'claude-3-5-sonnet-20241022',
   openrouter: 'openai/gpt-4o-mini',
   custom: 'nome-do-modelo',
+};
+
+// How each provider transcribes audio, shown as a hint under the picker.
+const STT_NOTE = {
+  gemini: 'Transcreve áudio nativamente (recomendado).',
+  openai: 'Transcreve via Whisper (whisper-1). O campo Model define só a ata.',
+  groq: 'Transcreve via Whisper (whisper-large-v3-turbo), rápido. O Model define só a ata.',
+  openrouter: 'Só transcreve com um modelo que aceite áudio (ex.: google/gemini-2.5-flash).',
+  custom: 'Transcreve via Whisper no seu endpoint (/v1/audio/transcriptions).',
+  claude: 'Não transcreve áudio — gera apenas a ata a partir de uma transcrição.',
 };
 
 export async function render(root) {
@@ -43,7 +54,7 @@ export async function render(root) {
       <div class="vader-card rounded-[18px] p-6 space-y-5">
         <div>
           <h3 class="text-label-sm text-primary uppercase font-bold tracking-widest">Artificial Intelligence</h3>
-          <p class="text-on-surface-variant text-label-sm font-label-sm mt-1">O dispositivo fala direto com o provedor escolhido. Transcrição on-device usa Google Gemini; a ata pode ser gerada por qualquer provedor.</p>
+          <p class="text-on-surface-variant text-label-sm font-label-sm mt-1">O dispositivo fala direto com o provedor escolhido. Transcrição via Gemini, Groq, OpenAI, OpenRouter ou endpoint Custom; a ata pode ser gerada por qualquer provedor.</p>
         </div>
 
         <div>
@@ -51,6 +62,7 @@ export async function render(root) {
           <select id="ai-provider" class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-body-md text-on-surface">
             ${PROVIDERS.map((p) => `<option value="${p.id}" ${prov.provider === p.id ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}
           </select>
+          <p id="ai-stt-note" class="text-label-sm font-label-sm mt-2 flex items-start gap-1"></p>
         </div>
 
         <div>
@@ -149,7 +161,17 @@ export async function render(root) {
   const aiTempVal = root.querySelector('#ai-temp-val');
   const aiLang = root.querySelector('#ai-lang');
   const aiMsg = root.querySelector('#ai-msg');
+  const aiSttNote = root.querySelector('#ai-stt-note');
   const aiShow = (t, ok) => { aiMsg.textContent = t; aiMsg.className = `text-label-sm font-label-sm ${ok ? 'text-primary' : 'text-error'}`; aiMsg.classList.remove('hidden'); };
+
+  // Show how the selected provider handles audio (transcription vs minutes-only).
+  const renderSttNote = (provider) => {
+    const ok = canTranscribe(provider);
+    const icon = ok ? 'graphic_eq' : 'info';
+    aiSttNote.className = `text-label-sm font-label-sm mt-2 flex items-start gap-1 ${ok ? 'text-on-secondary-container' : 'text-error'}`;
+    aiSttNote.innerHTML = `<span class="material-symbols-outlined text-[14px] leading-4">${icon}</span><span>${esc(STT_NOTE[provider] || '')}</span>`;
+  };
+  renderSttNote(prov.provider);
 
   const aiForm = () => ({
     provider: aiProvider.value,
@@ -236,6 +258,7 @@ export async function render(root) {
   aiBaseUrl.addEventListener('change', loadModels);
 
   aiProvider.addEventListener('change', () => {
+    renderSttNote(aiProvider.value);
     aiModel.placeholder = MODEL_PLACEHOLDER[aiProvider.value] || '';
     // Base URL only applies to Custom; hide it for providers with a fixed endpoint.
     const isCustom = aiProvider.value === PROVIDER_CUSTOM;

@@ -11,7 +11,7 @@ import { CapacitorHttp } from '@capacitor/core';
 import { isNative } from '../config.js';
 import { blobToBase64 } from '../export/share.js';
 import {
-  PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_OPENROUTER, PROVIDER_CLAUDE, PROVIDER_CUSTOM,
+  PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_GROQ, PROVIDER_OPENROUTER, PROVIDER_CLAUDE, PROVIDER_CUSTOM,
 } from '../storage/providerSettings.js';
 
 const TRANSCRIPTION_PROMPT = `You are a professional meeting transcription assistant.
@@ -46,8 +46,17 @@ export class AIError extends Error {}
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_BASE = {
   [PROVIDER_OPENAI]: 'https://api.openai.com',
+  [PROVIDER_GROQ]: 'https://api.groq.com/openai',
   [PROVIDER_CLAUDE]: 'https://api.anthropic.com',
   [PROVIDER_OPENROUTER]: 'https://openrouter.ai/api',
+};
+
+// Default speech-to-text (Whisper) model per OpenAI-compatible provider. Kept
+// separate from cfg.model (which drives the minutes/chat step). Custom points
+// at the user's own model.
+const STT_MODEL = {
+  [PROVIDER_GROQ]: 'whisper-large-v3-turbo',
+  [PROVIDER_OPENAI]: 'whisper-1',
 };
 
 /** Trim trailing slashes and an accidental trailing "/v1" (callers add /v1/...). */
@@ -93,6 +102,73 @@ async function httpJson(method, url, headers, data) {
   try { json = text ? JSON.parse(text) : {}; } catch (_) { json = { raw: text }; }
   if (!res.ok) throw new AIError(`Provedor ${res.status}: ${String(text).slice(0, 400)}`);
   return json;
+}
+
+/**
+ * POST multipart/form-data with a single file part (Whisper-style STT).
+ * Native: CapacitorHttp `dataType:'formData'` (base64File entry) issues a real
+ * native multipart request, so provider CORS never applies. Web: FormData +
+ * fetch (works for CORS-enabled providers; most STT endpoints block browsers,
+ * so the whisper path is native-first).
+ */
+async function httpMultipart(url, headers, fields, fileField, blob, mime, filename) {
+  if (isNative && CapacitorHttp && typeof CapacitorHttp.request === 'function') {
+    const base64 = await blobToBase64(blob);
+    const boundary = `----doteanote${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+    const data = [
+      ...Object.entries(fields).map(([key, value]) => ({ type: 'string', key, value: String(value) })),
+      { type: 'base64File', key: fileField, value: base64, fileName: filename, contentType: mime },
+    ];
+    const res = await CapacitorHttp.request({
+      method: 'POST',
+      url,
+      headers: { ...headers, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      dataType: 'formData',
+      data,
+    });
+    if (res.status >= 400) {
+      const detail = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      throw new AIError(`Provedor ${res.status}: ${String(detail).slice(0, 400)}`);
+    }
+    return typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
+  }
+  // Web: let the browser set the multipart boundary (don't force Content-Type).
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(fields)) fd.append(k, String(v));
+  fd.append(fileField, blob, filename);
+  const res = await fetch(url, { method: 'POST', headers, body: fd });
+  const text = await res.text();
+  let json;
+  try { json = text ? JSON.parse(text) : {}; } catch (_) { json = { raw: text }; }
+  if (!res.ok) throw new AIError(`Provedor ${res.status}: ${String(text).slice(0, 400)}`);
+  return json;
+}
+
+/** Whole-seconds -> "HH:MM:SS" (Whisper returns fractional seconds). */
+function secsToHms(seconds) {
+  const t = Math.max(0, Math.floor(Number(seconds) || 0));
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(Math.floor(t / 3600))}:${p(Math.floor((t % 3600) / 60))}:${p(t % 60)}`;
+}
+
+/** File extension for a clean mime (used as the multipart filename). */
+function extForMime(mime) {
+  const base = String(mime || '').split(';')[0];
+  return {
+    'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a',
+    'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav',
+    'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/aac': 'aac', 'audio/flac': 'flac',
+  }[base] || 'm4a';
+}
+
+/** Short format token for the OpenAI chat `input_audio` field. */
+function audioFormatForChat(mime) {
+  const base = String(mime || '').split(';')[0];
+  return {
+    'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav',
+    'audio/webm': 'webm', 'audio/mp4': 'mp4', 'audio/x-m4a': 'mp4', 'audio/m4a': 'mp4',
+    'audio/ogg': 'ogg', 'audio/flac': 'flac',
+  }[base] || 'mp3';
 }
 
 function extractJson(text) {
@@ -144,13 +220,27 @@ const INLINE_MAX_BYTES = 15 * 1024 * 1024;
 
 export async function transcribe(blob, mime, cfg) {
   requireKey(cfg);
-  if (cfg.provider !== PROVIDER_GEMINI) {
-    throw new AIError('Transcrição on-device disponível apenas com Google Gemini. Selecione Gemini em Configurações (os demais provedores geram a ata a partir de uma transcrição).');
-  }
   if (!blob) throw new AIError('Áudio indisponível para transcrição.');
-  const model = cfg.model || 'gemini-2.5-flash';
   const cleanMime = normalizeAudioMime(mime);
+  switch (cfg.provider) {
+    case PROVIDER_GEMINI:
+      return geminiTranscribe(blob, cleanMime, cfg);
+    case PROVIDER_OPENAI:
+    case PROVIDER_GROQ:
+    case PROVIDER_CUSTOM:
+      return whisperTranscribe(blob, cleanMime, cfg);
+    case PROVIDER_OPENROUTER:
+      return chatAudioTranscribe(blob, cleanMime, cfg);
+    case PROVIDER_CLAUDE:
+      throw new AIError('Claude não transcreve áudio (sem entrada de áudio). Selecione Gemini, Groq ou OpenAI para transcrever; o Claude ainda pode gerar a ata a partir da transcrição.');
+    default:
+      throw new AIError(`Provider desconhecido: ${cfg.provider}`);
+  }
+}
 
+/** Gemini: native audio in generateContent (inline base64, or Files API when large). */
+async function geminiTranscribe(blob, cleanMime, cfg) {
+  const model = cfg.model || 'gemini-2.5-flash';
   let audioPart;
   if (blob.size <= INLINE_MAX_BYTES) {
     audioPart = { inline_data: { mime_type: cleanMime, data: await blobToBase64(blob) } };
@@ -169,8 +259,69 @@ export async function transcribe(blob, mime, cfg) {
   };
   const resp = await httpJson('POST', url, { 'Content-Type': 'application/json' }, data);
   const text = resp?.candidates?.[0]?.content?.parts?.[0]?.text;
-  const parsed = extractJson(text);
-  const segments = Array.isArray(parsed) ? parsed : parsed.transcription;
+  return asSegments(extractJson(text));
+}
+
+/**
+ * OpenAI-compatible Whisper STT (OpenAI, Groq, Custom): multipart upload to
+ * /v1/audio/transcriptions, verbose_json for segment timings. Whisper gives no
+ * speaker labels, so every segment is tagged "Pessoa 1" (uniform with Gemini's
+ * shape); the minutes step still summarizes correctly.
+ */
+async function whisperTranscribe(blob, cleanMime, cfg) {
+  const base = resolvedBase(cfg);
+  const model = STT_MODEL[cfg.provider] || cfg.model || 'whisper-1';
+  const fields = { model, response_format: 'verbose_json' };
+  if (cfg.language && cfg.language !== 'auto') fields.language = cfg.language;
+  const filename = `audio.${extForMime(cleanMime)}`;
+  const resp = await httpMultipart(
+    `${base}/v1/audio/transcriptions`,
+    { Authorization: `Bearer ${cfg.apiKey}` },
+    fields, 'file', blob, cleanMime, filename,
+  );
+  const segs = resp?.segments;
+  if (Array.isArray(segs) && segs.length) {
+    return segs.map((s) => ({
+      speaker: 'Pessoa 1',
+      start: secsToHms(s.start),
+      end: secsToHms(s.end),
+      text: String(s.text || '').trim(),
+    }));
+  }
+  const text = String(resp?.text || '').trim();
+  if (!text) throw new AIError('Transcrição vazia do provedor.');
+  return [{ speaker: 'Pessoa 1', start: '00:00:00', end: '00:00:00', text }];
+}
+
+/**
+ * OpenRouter (and any OpenAI-compatible chat with audio): send the audio inline
+ * as `input_audio` to an audio-capable chat model and ask for the transcription
+ * JSON. The chosen model MUST accept audio input (e.g. google/gemini-2.5-flash,
+ * gpt-4o-audio-preview), else the provider returns a clear error.
+ */
+async function chatAudioTranscribe(blob, cleanMime, cfg) {
+  const base = resolvedBase(cfg);
+  const model = cfg.model || 'google/gemini-2.5-flash';
+  const body = {
+    model,
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: TRANSCRIPTION_PROMPT + langHint(cfg.language) },
+        { type: 'input_audio', input_audio: { data: await blobToBase64(blob), format: audioFormatForChat(cleanMime) } },
+      ],
+    }],
+    response_format: { type: 'json_object' },
+  };
+  if (cfg.temperature != null) body.temperature = cfg.temperature;
+  const resp = await httpJson('POST', `${base}/v1/chat/completions`,
+    { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' }, body);
+  return asSegments(extractJson(resp?.choices?.[0]?.message?.content));
+}
+
+/** Coerce a parsed transcription response into a segment array. */
+function asSegments(parsed) {
+  const segments = Array.isArray(parsed) ? parsed : parsed?.transcription;
   if (!Array.isArray(segments)) throw new AIError("Resposta de transcrição sem o array 'transcription'.");
   return segments;
 }
@@ -286,9 +437,10 @@ export async function generateMinutes(transcription, cfg) {
     return extractJson(resp?.candidates?.[0]?.content?.parts?.[0]?.text);
   }
 
-  if (cfg.provider === PROVIDER_OPENAI || cfg.provider === PROVIDER_OPENROUTER || cfg.provider === PROVIDER_CUSTOM) {
+  if (cfg.provider === PROVIDER_OPENAI || cfg.provider === PROVIDER_GROQ
+      || cfg.provider === PROVIDER_OPENROUTER || cfg.provider === PROVIDER_CUSTOM) {
     const body = {
-      model: cfg.model || 'gpt-4o-mini',
+      model: cfg.model || (cfg.provider === PROVIDER_GROQ ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini'),
       messages: [
         { role: 'system', content: MINUTES_PROMPT + langHint(cfg.language) },
         { role: 'user', content: 'Transcription:\n' + transcriptText },
@@ -382,8 +534,9 @@ export async function ping(cfg) {
       { model: cfg.model || 'claude-3-5-sonnet-20241022', max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] });
     return;
   }
-  // openai / openrouter / custom
+  // openai / groq / openrouter / custom
+  const pingModel = cfg.model || (cfg.provider === PROVIDER_GROQ ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini');
   await httpJson('POST', `${resolvedBase(cfg)}/v1/chat/completions`,
     { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
-    { model: cfg.model || 'gpt-4o-mini', messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 });
+    { model: pingModel, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 });
 }

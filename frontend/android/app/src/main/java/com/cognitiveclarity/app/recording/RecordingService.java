@@ -51,6 +51,9 @@ public class RecordingService extends Service {
     /** Target segment length. Keep in sync with the JS timestamp-offset logic. */
     private static final long SEGMENT_MS = 10 * 60 * 1000L; // 10 minutes
 
+    /** How often to sample the mic level for the live waveform (ms). */
+    private static final long AMP_INTERVAL_MS = 60L;
+
     private MediaRecorder recorder;
     private HandlerThread worker;
     private Handler workerHandler;
@@ -69,6 +72,27 @@ public class RecordingService extends Service {
             boolean ok = startNewSegment();
             if (ok && workerHandler != null) {
                 workerHandler.postDelayed(this, SEGMENT_MS);
+            }
+        }
+    };
+
+    /** Samples the live mic level and pushes it to JS for the waveform UI. */
+    private final Runnable amplitudeRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!RecordingState.recording) return;
+            try {
+                MediaRecorder r = recorder;
+                RecordingState.AmplitudeCallback cb = RecordingState.amplitudeCallback;
+                if (r != null && cb != null) {
+                    // getMaxAmplitude() returns 0..32767 (max since the previous call).
+                    // sqrt maps it to a livelier, more perceptual 0..1 level for speech.
+                    double norm = Math.min(1.0, Math.sqrt(r.getMaxAmplitude() / 32767.0));
+                    cb.onAmplitude(norm);
+                }
+            } catch (Exception ignore) { /* meter is best-effort */ }
+            if (workerHandler != null) {
+                workerHandler.postDelayed(this, AMP_INTERVAL_MS);
             }
         }
     };
@@ -107,6 +131,7 @@ public class RecordingService extends Service {
                 RecordingState.recording = true;
                 RecordingState.startedAt = System.currentTimeMillis();
                 workerHandler.postDelayed(rotateRunnable, SEGMENT_MS);
+                workerHandler.postDelayed(amplitudeRunnable, AMP_INTERVAL_MS);
                 Log.i(TAG, "Recording started (segmented) -> " + currentSegmentPath);
             } else {
                 stopForegroundAndSelf();
@@ -121,6 +146,7 @@ public class RecordingService extends Service {
         }
         workerHandler.post(() -> {
             workerHandler.removeCallbacks(rotateRunnable);
+            workerHandler.removeCallbacks(amplitudeRunnable);
             if (RecordingState.recording) {
                 finalizeCurrentSegment(true); // emit the last segment
             }

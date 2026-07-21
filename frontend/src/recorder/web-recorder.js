@@ -17,6 +17,56 @@ let segmentCb = null;
 let rotateTimer = null;
 let segIndex = 0;
 
+// --- Real-time level meter (drives the waveform UI) -------------------------
+let audioCtx = null;
+let analyser = null;
+let levelData = null;
+let levelRAF = null;
+let levelCb = null;
+
+/** Tap the live mic stream with an AnalyserNode and push a 0..1 level per frame. */
+function startLevelMeter() {
+  if (!stream || audioCtx) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') audioCtx.resume?.();
+    const src = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.6;
+    src.connect(analyser);
+    levelData = new Uint8Array(analyser.frequencyBinCount);
+    const tick = () => {
+      analyser.getByteFrequencyData(levelData);
+      let sum = 0;
+      for (let i = 0; i < levelData.length; i++) sum += levelData[i];
+      const avg = sum / levelData.length / 255; // 0..1
+      if (levelCb) levelCb(Math.min(1, avg * 1.8)); // scale up: speech rarely maxes out
+      levelRAF = requestAnimationFrame(tick);
+    };
+    tick();
+  } catch (_) { /* level meter is optional; recording still works */ }
+}
+
+function stopLevelMeter() {
+  if (levelRAF) { cancelAnimationFrame(levelRAF); levelRAF = null; }
+  if (audioCtx) { try { audioCtx.close(); } catch (_) { /* noop */ } audioCtx = null; }
+  analyser = null;
+  levelData = null;
+}
+
+/** Subscribe to live 0..1 mic levels; starts the meter if the stream is up. */
+export function subscribeLevel(cb) {
+  levelCb = cb;
+  startLevelMeter();
+}
+
+export function unsubscribeLevel() {
+  levelCb = null;
+  stopLevelMeter();
+}
+
 function pickMimeType() {
   const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/mpeg'];
   for (const c of candidates) {
@@ -92,6 +142,9 @@ export async function start() {
   segIndex = 0;
   startSegmentRecorder();
   scheduleRotate();
+  // If a level subscriber is already waiting (subscribeLevel runs before start()
+  // in the recording view), the stream is now up — kick off the meter.
+  if (levelCb) startLevelMeter();
   return { started: true };
 }
 
@@ -101,6 +154,7 @@ export function isRecording() {
 
 export async function stop() {
   if (rotateTimer) { clearTimeout(rotateTimer); rotateTimer = null; }
+  stopLevelMeter();
   const idx = segIndex;
   const blob = await stopCurrent();
   if (stream) stream.getTracks().forEach((t) => t.stop());
