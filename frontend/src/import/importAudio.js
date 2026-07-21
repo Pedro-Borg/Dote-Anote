@@ -30,13 +30,14 @@ function guessMime(name) {
 
 /**
  * @param {File|Blob} file  the picked audio file
- * @param {object} cfg      provider settings
+ * @param {object} sttCfg   transcription (audio -> text) provider settings
+ * @param {object} ataCfg   minutes (text -> ata) provider settings
  * @param {(status:string)=>void} onStatus  progress callback
  * @returns {Promise<{id:string, done:Promise<void>}>} the created meeting id
  *          (available immediately) plus a promise that settles when the
  *          detached transcription finishes.
  */
-export async function importAudioFile(file, cfg, onStatus = () => {}) {
+export async function importAudioFile(file, sttCfg, ataCfg, onStatus = () => {}) {
   const rawName = file.name || 'Áudio importado';
   const title = rawName.replace(/\.[^.]+$/, '') || 'Áudio importado';
   const mimeType = file.type || guessMime(rawName);
@@ -46,10 +47,13 @@ export async function importAudioFile(file, cfg, onStatus = () => {}) {
 
   try {
     setMeetingMeta(id, {
-      provider: cfg.provider,
-      providerLabel: providerLabel(cfg.provider),
-      model: cfg.model || '',
-      language: cfg.language,
+      provider: sttCfg.provider,
+      providerLabel: providerLabel(sttCfg.provider),
+      model: sttCfg.model || '',
+      ataProvider: ataCfg.provider,
+      ataProviderLabel: providerLabel(ataCfg.provider),
+      ataModel: ataCfg.model || '',
+      language: sttCfg.language,
       processedAt: new Date().toISOString(),
     });
   } catch (_) { /* best-effort */ }
@@ -61,9 +65,9 @@ export async function importAudioFile(file, cfg, onStatus = () => {}) {
   const done = (async () => {
     try {
       if (file.size > SEGMENT_THRESHOLD) {
-        await transcribeSegmented(id, file, mimeType, cfg, onStatus);
+        await transcribeSegmented(id, file, mimeType, sttCfg, ataCfg, onStatus);
       } else {
-        await transcribeSingle(id, file, mimeType, cfg, onStatus);
+        await transcribeSingle(id, file, mimeType, sttCfg, ataCfg, onStatus);
       }
     } catch (e) {
       await updateMeeting(id, { status: 'failed', error: String(e?.message || e).slice(0, 200) });
@@ -74,18 +78,18 @@ export async function importAudioFile(file, cfg, onStatus = () => {}) {
 }
 
 /** Small file: one inline transcription. */
-async function transcribeSingle(id, file, mimeType, cfg, onStatus) {
+async function transcribeSingle(id, file, mimeType, sttCfg, ataCfg, onStatus) {
   try {
     await saveAudioSegment(id, { native: false, index: 0, filename: file.name || 'import.m4a', mimeType, blob: file });
   } catch (_) { /* best-effort */ }
 
   onStatus('Transcrevendo áudio...');
-  const transcription = await transcribe(file, mimeType, cfg);
+  const transcription = await transcribe(file, mimeType, sttCfg);
 
   onStatus('Gerando ata...');
   let minutes = null;
   try {
-    minutes = await generateMinutes(transcription, cfg);
+    minutes = await generateMinutes(transcription, ataCfg);
   } catch (e) {
     await updateMeeting(id, { status: 'completed', transcription, minutes: null, error: `Ata falhou: ${e.message}` });
     return;
@@ -94,7 +98,7 @@ async function transcribeSingle(id, file, mimeType, cfg, onStatus) {
 }
 
 /** Large file: split on-device, transcribe chunks in parallel, stitch timeline. */
-async function transcribeSegmented(id, file, mimeType, cfg, onStatus) {
+async function transcribeSegmented(id, file, mimeType, sttCfg, ataCfg, onStatus) {
   const segs = await segmentAudioFile(file, {
     segmentSec: SEGMENT_SECONDS,
     onStage: (t) => onStatus(t),
@@ -118,7 +122,7 @@ async function transcribeSegmented(id, file, mimeType, cfg, onStatus) {
 
   async function runOne(seg) {
     try {
-      const part = await transcribe(seg.blob, seg.mimeType, cfg);
+      const part = await transcribe(seg.blob, seg.mimeType, sttCfg);
       parts[seg.index] = shiftTranscript(part, seg.index * SEGMENT_SECONDS);
     } catch (e) {
       parts[seg.index] = [];
@@ -146,7 +150,7 @@ async function transcribeSegmented(id, file, mimeType, cfg, onStatus) {
   onStatus('Gerando ata...');
   let minutes = null;
   try {
-    minutes = await generateMinutes(fullTranscript, cfg);
+    minutes = await generateMinutes(fullTranscript, ataCfg);
   } catch (e) {
     await updateMeeting(id, {
       status: 'completed', transcription: fullTranscript, minutes: null, error: `Ata falhou: ${e.message}`,

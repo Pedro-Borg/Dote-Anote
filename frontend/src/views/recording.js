@@ -8,7 +8,7 @@ import { readSegmentBlob } from '../recorder/native-recorder.js';
 import { createMeeting, updateMeeting } from '../api.js';
 import { isNative } from '../config.js';
 import { saveAudioSegment } from '../storage/localFiles.js';
-import { getProviderSettings, needsApiKey, providerLabel } from '../storage/providerSettings.js';
+import { getSttSettings, getAtaSettings, needsSttKey, needsAtaKey, providerLabel } from '../storage/providerSettings.js';
 import { setMeetingMeta } from '../storage/meetingMeta.js';
 import { transcribe, generateMinutes, shiftTranscript } from '../ai/localAI.js';
 
@@ -35,15 +35,19 @@ function audioDurationSec(blob) {
 }
 
 export async function render(root) {
-  // Guard: every provider needs an API key configured in Settings (full-local).
-  const providerSettings = getProviderSettings();
-  if (needsApiKey(providerSettings)) {
+  // Guard: transcription AND minutes providers each need an API key (full-local).
+  const sttCfg = getSttSettings();
+  const ataCfg = getAtaSettings();
+  if (needsSttKey(sttCfg) || needsAtaKey(ataCfg)) {
+    const missing = needsSttKey(sttCfg)
+      ? `transcrição (${providerLabel(sttCfg.provider)})`
+      : `ata (${providerLabel(ataCfg.provider)})`;
     root.innerHTML = `
       ${topBar()}
       <main class="max-w-xl mx-auto px-container-padding pt-16 text-center">
         <span class="material-symbols-outlined text-primary text-5xl">key_off</span>
         <h2 class="text-headline-md font-headline-md text-white uppercase tracking-tight mt-4 mb-2">API não configurada</h2>
-        <p class="text-on-surface-variant mb-6">Configure a API Key de <span class="text-primary">${esc(providerLabel(providerSettings.provider))}</span> em Configurações › Artificial Intelligence antes de gravar.</p>
+        <p class="text-on-surface-variant mb-6">Configure a API Key de <span class="text-primary">${esc(missing)}</span> em Configurações › Artificial Intelligence antes de gravar.</p>
         <button id="to-settings" class="bg-[#ff1a1a] text-white px-6 py-3 rounded-lg font-bold uppercase tracking-widest">Abrir Configurações</button>
       </main>`;
     root.querySelector('#to-settings').addEventListener('click', () => navigate('#/settings'));
@@ -135,8 +139,7 @@ export async function render(root) {
     segProgress.classList.remove('hidden');
   };
 
-  // --- Live transcription state ---
-  const providerCfg = providerSettings;
+  // --- Live transcription state (sttCfg/ataCfg resolved in the guard above) ---
   let meetingId = null;
   const fullTranscript = [];
   let offsetSec = 0;
@@ -169,7 +172,7 @@ export async function render(root) {
     if (!dur || !Number.isFinite(dur)) dur = seg.last ? 0 : SEGMENT_SECONDS;
 
     try {
-      const segs = await transcribe(blob, seg.mimeType, providerCfg);
+      const segs = await transcribe(blob, seg.mimeType, sttCfg);
       const shifted = shiftTranscript(segs, offsetSec);
       fullTranscript.push(...shifted);
       transcribedCount++;
@@ -201,10 +204,13 @@ export async function render(root) {
     await updateMeeting(meetingId, { status: 'recording' });
     try {
       setMeetingMeta(meetingId, {
-        provider: providerCfg.provider,
-        providerLabel: providerLabel(providerCfg.provider),
-        model: providerCfg.model || '',
-        language: providerCfg.language,
+        provider: sttCfg.provider,
+        providerLabel: providerLabel(sttCfg.provider),
+        model: sttCfg.model || '',
+        ataProvider: ataCfg.provider,
+        ataProviderLabel: providerLabel(ataCfg.provider),
+        ataModel: ataCfg.model || '',
+        language: sttCfg.language,
         processedAt: new Date().toISOString(),
       });
     } catch (_) { /* best-effort */ }
@@ -265,7 +271,7 @@ export async function render(root) {
       showOverlay('Gerando ata...');
       let minutes = null;
       try {
-        minutes = await generateMinutes(fullTranscript, providerCfg);
+        minutes = await generateMinutes(fullTranscript, ataCfg);
       } catch (minutesErr) {
         await updateMeeting(meetingId, {
           status: 'completed', transcription: fullTranscript, minutes: null,

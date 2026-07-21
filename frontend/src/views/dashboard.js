@@ -2,7 +2,7 @@
 import { listMeetings, removeMeeting } from '../api.js';
 import { topBar, bottomNav, fmtDate, statusChip, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
-import { isAiConfigured, activeProviderDisplay, getProviderSettings, needsApiKey } from '../storage/providerSettings.js';
+import { isAiConfigured, activeProviderDisplay, getSttSettings, getAtaSettings } from '../storage/providerSettings.js';
 import { importAudioFile } from '../import/importAudio.js';
 import {
   getAllMeetingMeta, getMeetingMeta, listFolders, allKnownTags, fmtDuration,
@@ -214,14 +214,15 @@ export async function render(root) {
   // --- Import audio -> transcribe ---
   const importInput = root.querySelector('#import-file');
   root.querySelector('#qa-import').addEventListener('click', () => {
-    if (needsApiKey(getProviderSettings())) { navigate('#/settings'); return; }
+    if (!isAiConfigured()) { navigate('#/settings'); return; }
     importInput.click();
   });
   importInput.addEventListener('change', async () => {
     const file = importInput.files && importInput.files[0];
     if (!file) return;
-    const cfg = getProviderSettings();
-    if (needsApiKey(cfg)) { navigate('#/settings'); return; }
+    if (!isAiConfigured()) { navigate('#/settings'); return; }
+    const sttCfg = getSttSettings();
+    const ataCfg = getAtaSettings();
     const ov = root.querySelector('#import-overlay');
     const ovText = root.querySelector('#import-overlay-text');
     ov.classList.remove('hidden'); ov.classList.add('flex');
@@ -229,7 +230,7 @@ export async function render(root) {
     try {
       // Returns as soon as the meeting exists; transcription runs in the
       // background. Jump to the detail screen, which fills in live.
-      const { id } = await importAudioFile(file, cfg, (s) => { ovText.textContent = s; });
+      const { id } = await importAudioFile(file, sttCfg, ataCfg, (s) => { ovText.textContent = s; });
       navigate(`#/meeting/${id}`);
     } catch (e) {
       window.alert(`Falha ao importar: ${e.message}`);

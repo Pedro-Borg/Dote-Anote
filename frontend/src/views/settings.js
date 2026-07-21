@@ -1,11 +1,13 @@
-/** Settings — Artificial Intelligence + Storage. Full-local: no backend/server. */
+/** Settings — Artificial Intelligence (two providers: transcription + minutes)
+ *  + Storage. Full-local: no backend/server. */
 import { topBar, bottomNav, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import { testTranscription, listModels } from '../api.js';
 import { getRetention, setRetention, RETENTION_KEEP, RETENTION_DELETE } from '../storage/localFiles.js';
 import {
-  getProviderSettings, setProviderSettings,
-  PROVIDERS, PROVIDER_CUSTOM, LANGUAGES, canTranscribe,
+  getSttSettings, setSttSettings, getAtaSettings, setAtaSettings,
+  getLanguage, setLanguage,
+  PROVIDERS, STT_PROVIDER_LIST, PROVIDER_CUSTOM, LANGUAGES,
 } from '../storage/providerSettings.js';
 
 const MODEL_PLACEHOLDER = {
@@ -17,25 +19,74 @@ const MODEL_PLACEHOLDER = {
   custom: 'nome-do-modelo',
 };
 
-// How each provider transcribes audio, shown as a hint under the picker.
+// Short capability note per provider, shown under the transcription picker.
 const STT_NOTE = {
-  gemini: 'Transcreve áudio nativamente (recomendado).',
-  openai: 'Transcreve via Whisper (whisper-1). O campo Model define só a ata.',
-  groq: 'Transcreve via Whisper (whisper-large-v3-turbo), rápido. O Model define só a ata.',
+  gemini: 'Áudio nativo. Recomendado.',
+  openai: 'Whisper (whisper-1). O campo Model define apenas o teste/ata.',
+  groq: 'Whisper large-v3-turbo — rápido e barato. Ideal pra transcrever.',
   openrouter: 'Só transcreve com um modelo que aceite áudio (ex.: google/gemini-2.5-flash).',
-  custom: 'Transcreve via Whisper no seu endpoint (/v1/audio/transcriptions).',
-  claude: 'Não transcreve áudio — gera apenas a ata a partir de uma transcrição.',
+  custom: 'Whisper no seu endpoint (/v1/audio/transcriptions).',
 };
 
 export async function render(root) {
   const retention = getRetention();
-  const prov = getProviderSettings();
+  const stt = getSttSettings();
+  const ata = getAtaSettings();
+  const language = getLanguage();
 
-  const field = (id, label, value, placeholder, type = 'text', extra = '') => `
-    <div>
-      <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">${label}</label>
-      <input id="${id}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${extra}
-        class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-code-md text-on-surface" />
+  // A full provider card (provider, key, base URL, model, optional temperature,
+  // test + save). `prefix` namespaces the DOM ids so we can render it twice.
+  const providerCard = (prefix, title, subtitle, cfg, providerList, opts = {}) => `
+    <div class="vader-card rounded-[18px] p-6 space-y-5">
+      <div>
+        <h3 class="text-label-sm text-primary uppercase font-bold tracking-widest">${title}</h3>
+        <p class="text-on-surface-variant text-label-sm font-label-sm mt-1">${subtitle}</p>
+      </div>
+
+      <div>
+        <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Provider</label>
+        <select id="${prefix}-provider" class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-body-md text-on-surface">
+          ${providerList.map((p) => `<option value="${p.id}" ${cfg.provider === p.id ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}
+        </select>
+        ${opts.notes ? `<p id="${prefix}-note" class="text-label-sm font-label-sm text-on-secondary-container mt-2"></p>` : ''}
+      </div>
+
+      <div>
+        <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">API Key</label>
+        <div class="mt-2 flex gap-2">
+          <input id="${prefix}-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+            value="${esc(cfg.apiKey)}" placeholder="••••••••••••"
+            class="flex-1 bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-code-md text-on-surface" />
+          <button id="${prefix}-reveal" type="button" aria-label="Mostrar/ocultar" class="px-3 rounded-lg border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary"><span class="material-symbols-outlined text-[20px]">visibility</span></button>
+        </div>
+      </div>
+
+      <div id="${prefix}-baseurl-row" class="${cfg.provider === PROVIDER_CUSTOM ? '' : 'hidden'}">
+        <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Base URL <span class="opacity-60 normal-case font-normal">(endpoint OpenAI-compatível)</span></label>
+        <input id="${prefix}-baseurl" type="url" inputmode="url" autocomplete="off" value="${esc(cfg.baseUrl)}" placeholder="https://seu-endpoint (sem /v1)"
+          class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-code-md text-on-surface" />
+      </div>
+
+      <div>
+        <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Model <span id="${prefix}-model-status" class="opacity-60 normal-case font-normal">(opcional)</span></label>
+        <select id="${prefix}-model-select" class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-body-md text-on-surface hidden"></select>
+        <input id="${prefix}-model" type="text" value="${esc(cfg.model)}" placeholder="${esc(MODEL_PLACEHOLDER[cfg.provider] || '')}" autocomplete="off"
+          class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-code-md text-on-surface" />
+        <p id="${prefix}-model-hint" class="text-label-sm font-label-sm text-on-secondary-container mt-2 hidden"></p>
+      </div>
+
+      ${opts.temperature ? `
+      <div>
+        <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Temperature <span id="${prefix}-temp-val" class="text-primary">${cfg.temperature.toFixed(1)}</span></label>
+        <input id="${prefix}-temp" type="range" min="0" max="2" step="0.1" value="${cfg.temperature}" class="mt-3 w-full accent-[#ff1a1a]" />
+        <div class="flex justify-between text-label-sm text-on-secondary-container font-label-sm"><span>0.0</span><span>2.0</span></div>
+      </div>` : ''}
+
+      <div class="flex flex-wrap gap-3">
+        <button id="${prefix}-save" class="bg-[#ff1a1a] text-white px-6 py-3 rounded-lg font-bold uppercase tracking-widest flex items-center gap-2 active:scale-95 transition-transform shadow-[0_0_20px_rgba(255,26,26,0.4)]"><span class="material-symbols-outlined text-[18px]">save</span> Salvar</button>
+        <button id="${prefix}-test" class="border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary px-6 py-3 rounded-lg font-bold uppercase tracking-widest flex items-center gap-2 active:scale-95 transition-transform"><span class="material-symbols-outlined text-[18px]">wifi_tethering</span> Testar</button>
+      </div>
+      <p id="${prefix}-msg" class="text-label-sm font-label-sm hidden"></p>
     </div>`;
 
   root.innerHTML = `
@@ -47,69 +98,33 @@ export async function render(root) {
 
       <section class="mb-8">
         <h2 class="text-headline-md font-headline-md text-white uppercase tracking-tight mb-1">Configurações</h2>
-        <p class="text-on-surface-variant text-label-sm font-label-sm">App local — nenhum servidor necessário. Só a sua API.</p>
+        <p class="text-on-surface-variant text-label-sm font-label-sm">App local — nenhum servidor necessário. Só as suas APIs.</p>
       </section>
 
-      <!-- ========== ARTIFICIAL INTELLIGENCE ========== -->
-      <div class="vader-card rounded-[18px] p-6 space-y-5">
-        <div>
-          <h3 class="text-label-sm text-primary uppercase font-bold tracking-widest">Artificial Intelligence</h3>
-          <p class="text-on-surface-variant text-label-sm font-label-sm mt-1">O dispositivo fala direto com o provedor escolhido. Transcrição via Gemini, Groq, OpenAI, OpenRouter ou endpoint Custom; a ata pode ser gerada por qualquer provedor.</p>
-        </div>
-
-        <div>
-          <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Provider</label>
-          <select id="ai-provider" class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-body-md text-on-surface">
-            ${PROVIDERS.map((p) => `<option value="${p.id}" ${prov.provider === p.id ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}
-          </select>
-          <p id="ai-stt-note" class="text-label-sm font-label-sm mt-2 flex items-start gap-1"></p>
-        </div>
-
-        <div>
-          <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">API Key</label>
-          <div class="mt-2 flex gap-2">
-            <input id="ai-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
-              value="${esc(prov.apiKey)}" placeholder="••••••••••••"
-              class="flex-1 bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-code-md text-on-surface" />
-            <button id="ai-reveal" type="button" aria-label="Mostrar/ocultar" class="px-3 rounded-lg border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary"><span class="material-symbols-outlined text-[20px]">visibility</span></button>
-          </div>
-        </div>
-
-        <div id="ai-baseurl-row" class="${prov.provider === PROVIDER_CUSTOM ? '' : 'hidden'}">
-          ${field('ai-baseurl', 'Base URL <span class="opacity-60 normal-case font-normal">(endpoint OpenAI-compatível)</span>', prov.baseUrl, 'https://seu-endpoint (sem /v1)', 'url', 'inputmode="url" autocomplete="off"')}
-        </div>
-
-        <div>
-          <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Model <span id="ai-model-status" class="opacity-60 normal-case font-normal">(opcional)</span></label>
-          <select id="ai-model-select" class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-body-md text-on-surface hidden"></select>
-          <input id="ai-model" type="text" value="${esc(prov.model)}" placeholder="${esc(MODEL_PLACEHOLDER[prov.provider] || '')}" autocomplete="off"
-            class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-code-md text-on-surface" />
-          <p id="ai-model-hint" class="text-label-sm font-label-sm text-on-secondary-container mt-2 hidden"></p>
-        </div>
-
-        <div>
-          <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Temperature <span id="ai-temp-val" class="text-primary">${prov.temperature.toFixed(1)}</span></label>
-          <input id="ai-temp" type="range" min="0" max="2" step="0.1" value="${prov.temperature}" class="mt-3 w-full accent-[#ff1a1a]" />
-          <div class="flex justify-between text-label-sm text-on-secondary-container font-label-sm"><span>0.0</span><span>2.0</span></div>
-        </div>
-
-        <div>
-          <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Transcription language</label>
+      <div class="vader-card rounded-[18px] p-6 mb-6">
+        <h3 class="text-label-sm text-primary uppercase font-bold tracking-widest">Artificial Intelligence</h3>
+        <p class="text-on-surface-variant text-label-sm font-label-sm mt-1">Duas IAs separadas: uma transcreve o áudio (rápida), outra formaliza a ata (a que julgar melhor). O dispositivo fala direto com cada provedor.</p>
+        <div class="mt-4">
+          <label class="text-label-sm text-on-surface-variant uppercase font-bold tracking-widest">Idioma da transcrição</label>
           <select id="ai-lang" class="mt-2 w-full bg-black border border-outline-variant rounded-lg py-3 px-4 focus:ring-1 focus:ring-primary focus:border-primary outline-none font-body-md text-on-surface">
-            ${LANGUAGES.map((l) => `<option value="${l.id}" ${prov.language === l.id ? 'selected' : ''}>${esc(l.label)}</option>`).join('')}
+            ${LANGUAGES.map((l) => `<option value="${l.id}" ${language === l.id ? 'selected' : ''}>${esc(l.label)}</option>`).join('')}
           </select>
         </div>
-
-        <div class="flex flex-wrap gap-3">
-          <button id="ai-save" class="bg-[#ff1a1a] text-white px-6 py-3 rounded-lg font-bold uppercase tracking-widest flex items-center gap-2 active:scale-95 transition-transform shadow-[0_0_20px_rgba(255,26,26,0.4)]"><span class="material-symbols-outlined text-[18px]">save</span> Save AI Settings</button>
-          <button id="ai-test" class="border border-surface-container-highest text-on-surface-variant hover:text-primary hover:border-primary px-6 py-3 rounded-lg font-bold uppercase tracking-widest flex items-center gap-2 active:scale-95 transition-transform"><span class="material-symbols-outlined text-[18px]">wifi_tethering</span> Test Connection</button>
-        </div>
-        <p id="ai-msg" class="text-label-sm font-label-sm hidden"></p>
-        <p class="text-on-secondary-container text-label-sm font-label-sm border-t border-surface-container-highest pt-4">
-          <span class="material-symbols-outlined text-[14px] align-middle">lock</span>
-          Your API key is encrypted locally and never sent anywhere except the selected provider.
-        </p>
       </div>
+
+      <div class="space-y-6">
+        ${providerCard('stt', '1 · Transcrição (áudio → texto)',
+          'Converte a fala em texto. Whisper (Groq/OpenAI) é rápido; Gemini transcreve nativamente.',
+          stt, STT_PROVIDER_LIST, { notes: true })}
+        ${providerCard('ata', '2 · Ata (texto → ata)',
+          'Gera a ata formal a partir da transcrição. Qualquer provedor serve (Claude/GPT/Gemini/…).',
+          ata, PROVIDERS, { temperature: true })}
+      </div>
+
+      <p class="text-on-secondary-container text-label-sm font-label-sm mt-4 flex items-start gap-1">
+        <span class="material-symbols-outlined text-[14px] leading-4">lock</span>
+        <span>As chaves são cifradas localmente e enviadas apenas ao provedor selecionado.</span>
+      </p>
 
       <!-- ========== STORAGE ========== -->
       <div class="vader-card rounded-[18px] p-6 mt-6 space-y-4">
@@ -138,6 +153,10 @@ export async function render(root) {
 
   root.querySelector('#back').addEventListener('click', () => navigate('#/'));
 
+  // --- Shared transcription language (auto-save) ---
+  const aiLang = root.querySelector('#ai-lang');
+  aiLang.addEventListener('change', () => setLanguage(aiLang.value));
+
   // --- Storage (auto-save) ---
   const retMsg = root.querySelector('#retention-msg');
   root.querySelectorAll('input[name="retention"]').forEach((radio) => {
@@ -148,152 +167,154 @@ export async function render(root) {
     });
   });
 
-  // --- AI ---
-  const aiProvider = root.querySelector('#ai-provider');
-  const aiKey = root.querySelector('#ai-key');
-  const aiBaseUrl = root.querySelector('#ai-baseurl');
-  const aiBaseUrlRow = root.querySelector('#ai-baseurl-row');
-  const aiModel = root.querySelector('#ai-model');
-  const aiModelSelect = root.querySelector('#ai-model-select');
-  const aiModelStatus = root.querySelector('#ai-model-status');
-  const aiModelHint = root.querySelector('#ai-model-hint');
-  const aiTemp = root.querySelector('#ai-temp');
-  const aiTempVal = root.querySelector('#ai-temp-val');
-  const aiLang = root.querySelector('#ai-lang');
-  const aiMsg = root.querySelector('#ai-msg');
-  const aiSttNote = root.querySelector('#ai-stt-note');
-  const aiShow = (t, ok) => { aiMsg.textContent = t; aiMsg.className = `text-label-sm font-label-sm ${ok ? 'text-primary' : 'text-error'}`; aiMsg.classList.remove('hidden'); };
-
-  // Show how the selected provider handles audio (transcription vs minutes-only).
-  const renderSttNote = (provider) => {
-    const ok = canTranscribe(provider);
-    const icon = ok ? 'graphic_eq' : 'info';
-    aiSttNote.className = `text-label-sm font-label-sm mt-2 flex items-start gap-1 ${ok ? 'text-on-secondary-container' : 'text-error'}`;
-    aiSttNote.innerHTML = `<span class="material-symbols-outlined text-[14px] leading-4">${icon}</span><span>${esc(STT_NOTE[provider] || '')}</span>`;
-  };
-  renderSttNote(prov.provider);
-
-  const aiForm = () => ({
-    provider: aiProvider.value,
-    apiKey: aiKey.value.trim(),
-    baseUrl: aiBaseUrl.value.trim(),
-    model: aiModel.value.trim(),
-    temperature: parseFloat(aiTemp.value),
-    language: aiLang.value,
+  // Wire both provider cards with identical behaviour (key reveal, model
+  // dropdown auto-populate, provider switch, save, test).
+  wireProviderCard(root, {
+    prefix: 'stt', getCfg: getSttSettings, setCfg: setSttSettings, includeTemp: false, notes: STT_NOTE,
   });
+  wireProviderCard(root, {
+    prefix: 'ata', getCfg: getAtaSettings, setCfg: setAtaSettings, includeTemp: true, notes: null,
+  });
+}
 
-  aiTemp.addEventListener('input', () => { aiTempVal.textContent = parseFloat(aiTemp.value).toFixed(1); });
+/** Attach all listeners for one provider card. */
+function wireProviderCard(root, { prefix, setCfg, includeTemp, notes }) {
+  const q = (id) => root.querySelector(`#${prefix}-${id}`);
+  const provider = q('provider');
+  const key = q('key');
+  const baseUrl = q('baseurl');
+  const baseUrlRow = q('baseurl-row');
+  const model = q('model');
+  const modelSelect = q('model-select');
+  const modelStatus = q('model-status');
+  const modelHint = q('model-hint');
+  const temp = includeTemp ? q('temp') : null;
+  const tempVal = includeTemp ? q('temp-val') : null;
+  const note = q('note');
+  const msg = q('msg');
+
+  const show = (t, ok) => { msg.textContent = t; msg.className = `text-label-sm font-label-sm ${ok ? 'text-primary' : 'text-error'}`; msg.classList.remove('hidden'); };
+  const renderNote = () => { if (note && notes) note.textContent = notes[provider.value] || ''; };
+  renderNote();
+
+  const form = () => {
+    const cfg = {
+      provider: provider.value,
+      apiKey: key.value.trim(),
+      baseUrl: baseUrl.value.trim(),
+      model: model.value.trim(),
+    };
+    if (includeTemp) cfg.temperature = parseFloat(temp.value);
+    return cfg;
+  };
+
+  if (temp) temp.addEventListener('input', () => { tempVal.textContent = parseFloat(temp.value).toFixed(1); });
 
   // --- Model dropdown: auto-populated once the API key is recognized ---
   const OTHER = '__other__';
-  let modelReqSeq = 0; // guards against out-of-order async responses
+  let modelReqSeq = 0;
 
   const showModelManual = (hint) => {
-    aiModelSelect.classList.add('hidden');
-    aiModel.classList.remove('hidden');
-    if (hint) { aiModelHint.textContent = hint; aiModelHint.classList.remove('hidden'); }
-    else aiModelHint.classList.add('hidden');
+    modelSelect.classList.add('hidden');
+    model.classList.remove('hidden');
+    if (hint) { modelHint.textContent = hint; modelHint.classList.remove('hidden'); }
+    else modelHint.classList.add('hidden');
   };
 
   const populateModels = (models) => {
-    const saved = aiModel.value.trim();
+    const saved = model.value.trim();
     const inList = saved && models.includes(saved);
     const opts = models.map((m) => `<option value="${esc(m)}" ${m === saved ? 'selected' : ''}>${esc(m)}</option>`);
     opts.push(`<option value="${OTHER}" ${saved && !inList ? 'selected' : ''}>✎ Outro (digitar manualmente)…</option>`);
-    aiModelSelect.innerHTML = opts.join('');
-    aiModelSelect.classList.remove('hidden');
-    aiModelHint.classList.add('hidden');
+    modelSelect.innerHTML = opts.join('');
+    modelSelect.classList.remove('hidden');
+    modelHint.classList.add('hidden');
     if (saved && !inList) {
-      // A previously-saved custom model that isn't in the list -> keep manual field.
-      aiModel.classList.remove('hidden');
+      model.classList.remove('hidden');
     } else {
-      if (!saved) aiModel.value = aiModelSelect.value; // adopt the first model
-      aiModel.classList.add('hidden');
+      if (!saved) model.value = modelSelect.value;
+      model.classList.add('hidden');
     }
   };
 
   const loadModels = async () => {
-    const cfg = aiForm();
-    if (!cfg.apiKey) { showModelManual(); aiModelStatus.textContent = '(opcional)'; return; }
+    const cfg = form();
+    if (!cfg.apiKey) { showModelManual(); modelStatus.textContent = '(opcional)'; return; }
     if (cfg.provider === PROVIDER_CUSTOM && !cfg.baseUrl) {
       showModelManual('Informe a Base URL para listar modelos.');
-      aiModelStatus.textContent = '(opcional)';
+      modelStatus.textContent = '(opcional)';
       return;
     }
     const seq = ++modelReqSeq;
-    aiModelStatus.textContent = '(carregando modelos…)';
+    modelStatus.textContent = '(carregando modelos…)';
     try {
       const models = await listModels(cfg);
-      if (seq !== modelReqSeq) return; // a newer request superseded this one
+      if (seq !== modelReqSeq) return;
       if (!models.length) {
         showModelManual('Nenhum modelo retornado — digite manualmente.');
-        aiModelStatus.textContent = '(opcional)';
+        modelStatus.textContent = '(opcional)';
         return;
       }
       populateModels(models);
-      aiModelStatus.textContent = `(${models.length} modelo${models.length > 1 ? 's' : ''})`;
+      modelStatus.textContent = `(${models.length} modelo${models.length > 1 ? 's' : ''})`;
     } catch (e) {
       if (seq !== modelReqSeq) return;
       showModelManual('Não foi possível listar modelos — digite manualmente.');
-      aiModelStatus.textContent = '(opcional)';
+      modelStatus.textContent = '(opcional)';
     }
   };
 
-  aiModelSelect.addEventListener('change', () => {
-    if (aiModelSelect.value === OTHER) {
-      aiModel.classList.remove('hidden');
-      aiModel.value = '';
-      aiModel.focus();
+  modelSelect.addEventListener('change', () => {
+    if (modelSelect.value === OTHER) {
+      model.classList.remove('hidden');
+      model.value = '';
+      model.focus();
     } else {
-      aiModel.value = aiModelSelect.value;
-      aiModel.classList.add('hidden');
+      model.value = modelSelect.value;
+      model.classList.add('hidden');
     }
   });
 
   let keyDebounce;
-  aiKey.addEventListener('input', () => {
+  key.addEventListener('input', () => {
     clearTimeout(keyDebounce);
     keyDebounce = setTimeout(loadModels, 700);
   });
-  aiBaseUrl.addEventListener('change', loadModels);
+  baseUrl.addEventListener('change', loadModels);
 
-  aiProvider.addEventListener('change', () => {
-    renderSttNote(aiProvider.value);
-    aiModel.placeholder = MODEL_PLACEHOLDER[aiProvider.value] || '';
-    // Base URL only applies to Custom; hide it for providers with a fixed endpoint.
-    const isCustom = aiProvider.value === PROVIDER_CUSTOM;
-    aiBaseUrlRow.classList.toggle('hidden', !isCustom);
-    if (isCustom) aiBaseUrl.placeholder = 'https://seu-endpoint (sem /v1)';
-    // Provider changed -> old model list is stale.
-    aiModelSelect.classList.add('hidden');
-    aiModel.classList.remove('hidden');
+  provider.addEventListener('change', () => {
+    renderNote();
+    model.placeholder = MODEL_PLACEHOLDER[provider.value] || '';
+    const isCustom = provider.value === PROVIDER_CUSTOM;
+    baseUrlRow.classList.toggle('hidden', !isCustom);
+    modelSelect.classList.add('hidden');
+    model.classList.remove('hidden');
     loadModels();
   });
 
-  // Auto-load models on entry if a key is already saved.
-  if (prov.apiKey) loadModels();
+  if (key.value.trim()) loadModels();
 
-  root.querySelector('#ai-reveal').addEventListener('click', () => {
-    const icon = root.querySelector('#ai-reveal .material-symbols-outlined');
-    if (aiKey.type === 'password') { aiKey.type = 'text'; icon.textContent = 'visibility_off'; }
-    else { aiKey.type = 'password'; icon.textContent = 'visibility'; }
+  q('reveal').addEventListener('click', () => {
+    const icon = root.querySelector(`#${prefix}-reveal .material-symbols-outlined`);
+    if (key.type === 'password') { key.type = 'text'; icon.textContent = 'visibility_off'; }
+    else { key.type = 'password'; icon.textContent = 'visibility'; }
   });
 
-  root.querySelector('#ai-save').addEventListener('click', () => {
-    setProviderSettings(aiForm());
-    aiKey.type = 'password';
-    root.querySelector('#ai-reveal .material-symbols-outlined').textContent = 'visibility';
-    aiShow(`Salvo. Provider: ${aiProvider.options[aiProvider.selectedIndex].text}.`, true);
+  q('save').addEventListener('click', () => {
+    setCfg(form());
+    key.type = 'password';
+    root.querySelector(`#${prefix}-reveal .material-symbols-outlined`).textContent = 'visibility';
+    show(`Salvo. Provider: ${provider.options[provider.selectedIndex].text}.`, true);
   });
 
-  root.querySelector('#ai-test').addEventListener('click', async () => {
-    aiShow('Testando conexão com o provedor...', true);
+  q('test').addEventListener('click', async () => {
+    show('Testando conexão com o provedor...', true);
     try {
-      const res = await testTranscription(aiForm());
-      aiShow(`Conexão OK (${res.provider}).`, true);
-      loadModels(); // refresh the model dropdown now that the key is confirmed
+      const res = await testTranscription(form());
+      show(`Conexão OK (${res.provider}).`, true);
+      loadModels();
     } catch (e) {
-      aiShow(`Falha: ${e.message}`, false);
+      show(`Falha: ${e.message}`, false);
     }
   });
 }

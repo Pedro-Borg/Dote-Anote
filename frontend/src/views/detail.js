@@ -13,7 +13,7 @@ import {
   allKnownTags, fmtDuration,
 } from '../storage/meetingMeta.js';
 import { transcribe, generateMinutes } from '../ai/localAI.js';
-import { getProviderSettings } from '../storage/providerSettings.js';
+import { getSttSettings, getAtaSettings } from '../storage/providerSettings.js';
 
 const IN_PROGRESS = new Set(['created', 'recording', 'audio_uploaded', 'processing']);
 
@@ -369,19 +369,20 @@ export async function render(root, params) {
         if (!blob) throw new Error('Áudio indisponível.');
 
         const meta = getMeetingMeta(meetingId);
-        const currentSettings = getProviderSettings();
+        const sttSettings = getSttSettings();
 
-        if (!currentSettings.apiKey || !currentSettings.apiKey.trim()) {
-          throw new Error('API Key não configurada em Configurações › Artificial Intelligence.');
+        if (!sttSettings.apiKey || !sttSettings.apiKey.trim()) {
+          throw new Error('API Key de transcrição não configurada em Configurações › Artificial Intelligence.');
         }
 
+        // Backend transcribes with one provider config — use the STT provider.
         const providerSettings = {
-          provider: meta.provider || currentSettings.provider,
-          apiKey: currentSettings.apiKey,
-          model: meta.model || currentSettings.model || '',
-          language: meta.language || currentSettings.language || 'auto',
-          temperature: currentSettings.temperature,
-          baseUrl: currentSettings.baseUrl || '',
+          provider: meta.provider || sttSettings.provider,
+          apiKey: sttSettings.apiKey,
+          model: meta.model || sttSettings.model || '',
+          language: meta.language || sttSettings.language || 'auto',
+          temperature: sttSettings.temperature,
+          baseUrl: sttSettings.baseUrl || '',
         };
 
         try {
@@ -449,20 +450,25 @@ export async function render(root, params) {
         if (!blob) throw new Error('Áudio indisponível.');
 
         const meta = getMeetingMeta(meetingId);
-        const currentSettings = getProviderSettings();
+        const sttSettings = getSttSettings();
+        const ataSettings = getAtaSettings();
 
-        // Validate API key is configured
-        if (!currentSettings.apiKey || !currentSettings.apiKey.trim()) {
-          throw new Error('API Key não configurada em Configurações › Artificial Intelligence.');
+        // Validate both keys are configured (transcription + minutes).
+        if (!sttSettings.apiKey.trim()) {
+          throw new Error('API Key de transcrição não configurada em Configurações › Artificial Intelligence.');
+        }
+        if (!ataSettings.apiKey.trim()) {
+          throw new Error('API Key da ata não configurada em Configurações › Artificial Intelligence.');
         }
 
+        // Transcription provider (also used by the backend large-file path).
         const providerSettings = {
-          provider: meta.provider || currentSettings.provider,
-          apiKey: currentSettings.apiKey,
-          model: meta.model || currentSettings.model || '',
-          language: meta.language || currentSettings.language || 'auto',
-          temperature: currentSettings.temperature,
-          baseUrl: currentSettings.baseUrl || '',
+          provider: meta.provider || sttSettings.provider,
+          apiKey: sttSettings.apiKey,
+          model: meta.model || sttSettings.model || '',
+          language: meta.language || sttSettings.language || 'auto',
+          temperature: sttSettings.temperature,
+          baseUrl: sttSettings.baseUrl || '',
         };
 
         try {
@@ -490,9 +496,9 @@ export async function render(root, params) {
             throw new Error(`Backend: ${e.message}`);
           }
         } else {
-          // Use device for small files
+          // Use device for small files: transcribe with STT provider, minutes with Ata provider.
           transcription = await transcribe(blob, mimeType, providerSettings);
-          minutes = await generateMinutes(transcription, providerSettings);
+          minutes = await generateMinutes(transcription, ataSettings);
         }
 
         try {
