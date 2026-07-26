@@ -271,6 +271,55 @@ export async function getAudioBlob(meetingId, forBackend = false) {
   return await idbGet(meetingId);
 }
 
+/** Read one on-device native recording file into a Blob (base64 -> bytes). */
+async function readNativeFileBlob(filename, mimeType) {
+  if (!filename) return null;
+  try {
+    const data = await Filesystem.readFile({
+      directory: Directory.External,
+      path: `${RECORDINGS_SUBDIR}/${filename}`,
+    });
+    const binaryString = atob(data.data);
+    const bytes = new Uint8Array(binaryString.length);
+    for (let i = 0; i < binaryString.length; i++) bytes[i] = binaryString.charCodeAt(i);
+    return new Blob([bytes], { type: mimeType || 'audio/mp4' });
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Ordered audio blobs for a meeting: one entry per segment, or a single entry
+ * for a legacy one-file recording. Used to re-run transcription (each segment is
+ * small, so no OOM even for long meetings) and to export the raw audio.
+ * Returns [] when no usable audio exists / it was deleted.
+ * @returns {Promise<Array<{index:number, blob:Blob, mimeType:string, filename:string}>>}
+ */
+export async function getAudioBlobs(meetingId) {
+  const m = getAudioMeta(meetingId);
+  if (!m || m.deleted) return [];
+  const mimeType = m.mimeType || (m.native ? 'audio/mp4' : 'audio/webm');
+
+  if (Array.isArray(m.segments) && m.segments.length) {
+    const out = [];
+    for (const s of m.segments) {
+      let blob = null;
+      if (m.native) blob = await readNativeFileBlob(s.filename, mimeType);
+      else if (s.key) blob = await idbGet(s.key);
+      if (blob && blob.size) {
+        out.push({ index: s.index || 0, blob, mimeType, filename: s.filename || `bloco_${s.index || 0}` });
+      }
+    }
+    return out;
+  }
+
+  // Legacy single-file recording.
+  const blob = m.native ? await readNativeFileBlob(m.filename, mimeType) : await idbGet(meetingId);
+  return blob && blob.size
+    ? [{ index: 0, blob, mimeType, filename: m.filename || `audio_${meetingId}` }]
+    : [];
+}
+
 /**
  * Delete the device audio for this meeting. Marks metadata as deleted.
  * Returns true if a deletion was attempted/performed.

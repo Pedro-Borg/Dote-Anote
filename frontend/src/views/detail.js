@@ -1,21 +1,59 @@
 /** Meeting detail — transcription + minutes tabs, live status polling, copy actions.
  *  Reuses markup from the "Detalhes da Transcrição" and "Resumo da IA" mockups. */
-import { getMeeting, updateMeeting, removeMeeting, processAudioBackend, splitProcessAudioBackend } from '../api.js';
+import { getMeeting, updateMeeting, removeMeeting } from '../api.js';
 import { topBar, bottomNav, statusLabel, fmtDate, esc } from '../ui/shell.js';
 import { navigate } from '../router.js';
 import {
   audioAvailable, audioDeleted, getPlayableSrcs, deleteAudio,
-  getRetention, RETENTION_DELETE, getAudioBlob, getAudioMeta,
+  getRetention, RETENTION_DELETE, getAudioBlobs,
 } from '../storage/localFiles.js';
 import { exportMeeting, EXPORT_FORMATS } from '../export/index.js';
+import { deliver } from '../export/share.js';
 import {
   getMeetingMeta, setTags, setFolder, listFolders, addFolder,
   allKnownTags, fmtDuration,
 } from '../storage/meetingMeta.js';
-import { transcribe, generateMinutes } from '../ai/localAI.js';
+import { transcribe, generateMinutes, shiftTranscript } from '../ai/localAI.js';
 import { getSttSettings, getAtaSettings } from '../storage/providerSettings.js';
 
 const IN_PROGRESS = new Set(['created', 'recording', 'audio_uploaded', 'processing']);
+
+// Nominal segment length (matches the recorders). Used as a timestamp-offset
+// fallback when a segment blob's real duration can't be measured.
+const SEGMENT_SECONDS = 10 * 60;
+
+/** Best-effort duration of an audio blob, in seconds (0 if unknown). */
+function audioDurationSec(blob) {
+  return new Promise((resolve) => {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = new Audio();
+      a.preload = 'metadata';
+      a.onloadedmetadata = () => {
+        const d = a.duration;
+        URL.revokeObjectURL(url);
+        resolve(Number.isFinite(d) && d > 0 ? d : 0);
+      };
+      a.onerror = () => { URL.revokeObjectURL(url); resolve(0); };
+      a.src = url;
+    } catch (_) { resolve(0); }
+  });
+}
+
+/** Filename-safe slug from the meeting title. */
+function safeTitle(t) {
+  return String(t || 'audio').replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'audio';
+}
+
+/** File extension for a raw audio mime type. */
+function extFromMime(mime) {
+  const b = String(mime || '').split(';')[0];
+  if (b.includes('webm')) return 'webm';
+  if (b.includes('wav')) return 'wav';
+  if (b.includes('mpeg') || b.includes('mp3')) return 'mp3';
+  if (b.includes('ogg')) return 'ogg';
+  return 'm4a';
+}
 
 function segmentHtml(seg, i) {
   const accent = i % 2 === 0 ? 'border-primary/40' : 'border-surface-container-highest';
@@ -92,12 +130,32 @@ function minutesHtml(min) {
   </div>`;
 }
 
-function statusBanner(m) {
+function statusBanner(m, aAvail) {
   if (m.status === 'failed') {
-    return `<div class="mb-6 p-4 rounded-xl border border-error/50 bg-error-container/20"><div class="flex items-center gap-2 text-error"><span class="material-symbols-outlined">error</span><span class="font-label-sm uppercase tracking-widest">Falha no processamento</span></div><p class="text-on-surface-variant text-body-md mt-2">${esc(m.error || 'Erro desconhecido.')}</p><div class="mt-3 flex flex-wrap gap-2"><button id="retry-btn" class="flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-black font-label-sm uppercase tracking-widest hover:bg-primary/80"><span class="material-symbols-outlined text-[18px]">refresh</span> Tentar Novamente</button><button id="split-btn" class="flex items-center gap-2 px-4 py-2 rounded-lg border border-primary text-primary font-label-sm uppercase tracking-widest hover:bg-primary/10"><span class="material-symbols-outlined text-[18px]">cut</span> Dividir e Tentar</button></div></div>`;
+    const retry = aAvail
+      ? `<div class="mt-3"><button id="retry-btn" class="flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-black font-label-sm uppercase tracking-widest hover:bg-primary/80 disabled:opacity-40 disabled:pointer-events-none"><span class="material-symbols-outlined text-[18px]">refresh</span> Tentar Novamente</button></div>`
+      : '';
+    return `<div class="mb-6 p-4 rounded-xl border border-error/50 bg-error-container/20"><div class="flex items-center gap-2 text-error"><span class="material-symbols-outlined">error</span><span class="font-label-sm uppercase tracking-widest">Falha no processamento</span></div><p class="text-on-surface-variant text-body-md mt-2">${esc(m.error || 'Erro desconhecido.')}</p>${retry}</div>`;
   }
   if (IN_PROGRESS.has(m.status)) {
-    return `<div class="mb-6 p-4 rounded-xl border border-surface-container-highest bg-surface-container-low flex items-center gap-3"><span class="material-symbols-outlined text-primary animate-spin">progress_activity</span><span class="font-label-sm text-on-surface uppercase tracking-widest">${esc(statusLabel(m.status))}...</span></div>`;
+    // Full-local mode has no background worker: a meeting sitting in an
+    // in-progress state means the app was closed/crashed mid-processing and it
+    // is stuck. When the audio is still on the device, let the user stop the
+    // stuck state and (re)start transcription from the saved audio.
+    const controls = aAvail ? `
+      <div class="mt-4 flex flex-wrap gap-2">
+        <button id="start-btn" class="flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-black font-label-sm uppercase tracking-widest hover:bg-primary/80 disabled:opacity-40 disabled:pointer-events-none">
+          <span class="material-symbols-outlined text-[18px]">play_arrow</span> Iniciar transcrição
+        </button>
+        <button id="stop-btn" class="flex items-center gap-2 px-4 py-2 rounded-lg border border-error/50 text-error font-label-sm uppercase tracking-widest hover:bg-error/10 disabled:opacity-40 disabled:pointer-events-none">
+          <span class="material-symbols-outlined text-[18px]">stop</span> Parar processamento
+        </button>
+      </div>
+      <p class="text-on-surface-variant text-body-md mt-2">Travado? O áudio está salvo no dispositivo. Pare o processamento e inicie a transcrição novamente.</p>` : '';
+    return `<div class="mb-6 p-4 rounded-xl border border-surface-container-highest bg-surface-container-low">
+      <div class="flex items-center gap-3"><span class="material-symbols-outlined text-primary animate-spin">progress_activity</span><span class="font-label-sm text-on-surface uppercase tracking-widest">${esc(statusLabel(m.status))}...</span></div>
+      ${controls}
+    </div>`;
   }
   return '';
 }
@@ -226,6 +284,7 @@ function orgHtml(meetingId) {
 export async function render(root, params) {
   const meetingId = params[0];
   let alive = true;
+  let busy = false; // a transcription is actively running in this view
   let autoDeleteChecked = false;
 
   /**
@@ -272,7 +331,7 @@ export async function render(root, params) {
           </div>
         </section>
 
-        ${statusBanner(m)}
+        ${statusBanner(m, aAvail)}
 
         <nav class="flex border-b border-surface-container-highest mb-8">
           <button data-tab="transcription" class="tab px-6 py-3 text-label-sm font-bold text-primary border-b-2 border-primary uppercase tracking-widest">Transcrição</button>
@@ -353,180 +412,118 @@ export async function render(root, params) {
       }
     });
 
-    // --- split and retry for large audio ---
-    const splitBtn = root.querySelector('#split-btn');
-    splitBtn?.addEventListener('click', async () => {
-      splitBtn.disabled = true;
+    // --- (re)run transcription from the saved on-device audio ---------------
+    // Segment-aware, device-only path (mirrors the live recording flow): each
+    // saved block is transcribed and its timestamps stitched onto one timeline,
+    // then the minutes are generated. Blocks are small, so long meetings work
+    // without OOM and without any backend. Shared by "Iniciar transcrição"
+    // (stuck) and "Tentar Novamente" (failed).
+    const runTranscription = async (btn) => {
+      if (busy) return;
+      busy = true;
+      if (btn) btn.disabled = true;
+
+      const apply = async (patch) => {
+        try { await updateMeeting(meetingId, patch); } catch (_) { /* keep local state */ }
+        Object.assign(meeting, patch);
+      };
+
       try {
-        const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
-
-        // For native Android with large files, can't load into memory
-        if (audioMeta?.native) {
-          throw new Error('Áudio nativo grande demais pra processar no device. Use backend (opção 1: ativar internet + backend rodando).');
-        }
-
-        const blob = await getAudioBlob(meetingId, true);  // forBackend=true
-        if (!blob) throw new Error('Áudio indisponível.');
-
-        const meta = getMeetingMeta(meetingId);
-        const sttSettings = getSttSettings();
-
-        if (!sttSettings.apiKey || !sttSettings.apiKey.trim()) {
+        const sttCfg = getSttSettings();
+        const ataCfg = getAtaSettings();
+        if (!sttCfg.apiKey || !sttCfg.apiKey.trim()) {
           throw new Error('API Key de transcrição não configurada em Configurações › Artificial Intelligence.');
         }
-
-        // Backend transcribes with one provider config — use the STT provider.
-        const providerSettings = {
-          provider: meta.provider || sttSettings.provider,
-          apiKey: sttSettings.apiKey,
-          model: meta.model || sttSettings.model || '',
-          language: meta.language || sttSettings.language || 'auto',
-          temperature: sttSettings.temperature,
-          baseUrl: sttSettings.baseUrl || '',
-        };
-
-        try {
-          await updateMeeting(meetingId, { status: 'processing', error: null });
-          meeting.status = 'processing';
-          meeting.error = null;
-          paint(meeting);
-        } catch (e) {
-          console.error('Paint error:', e);
-        }
-
-        const mimeType = audioMeta?.mimeType || 'audio/webm';
-
-        // Split and process via backend
-        try {
-          const result = await splitProcessAudioBackend(blob, mimeType, providerSettings);
-          const transcription = result.transcription;
-          const minutes = result.minutes;
-          if (result.error) throw new Error(result.error);
-
-          try {
-            await updateMeeting(meetingId, { status: 'completed', transcription, minutes, error: null });
-            meeting.status = 'completed';
-            meeting.transcription = transcription;
-            meeting.minutes = minutes;
-            meeting.error = null;
-            paint(meeting);
-          } catch (e) {
-            console.error('Paint error on success:', e);
-          }
-        } catch (e) {
-          throw new Error(`Backend split: ${e.message}`);
-        }
-      } catch (e) {
-        const errorMsg = String(e?.message || e || 'Erro desconhecido').slice(0, 200);
-        try {
-          await updateMeeting(meetingId, { status: 'failed', error: errorMsg });
-        } catch (_) { /* noop */ }
-        meeting.status = 'failed';
-        meeting.error = errorMsg;
-        try {
-          paint(meeting);
-        } catch (paintErr) {
-          console.error('Paint error on failure:', paintErr);
-        }
-      } finally {
-        splitBtn.disabled = false;
-      }
-    });
-
-    // --- retry transcription on failed status ---
-    const retryBtn = root.querySelector('#retry-btn');
-    retryBtn?.addEventListener('click', async () => {
-      retryBtn.disabled = true;
-      try {
-        const audioMeta = audioAvailable(meetingId) ? getAudioMeta(meetingId) : null;
-
-        // For native Android, can't load into memory - must use backend
-        if (audioMeta?.native) {
-          throw new Error('Áudio nativo. Clique "Dividir e Tentar" pra usar backend, ou re-grave em arquivo menor.');
-        }
-
-        const isLargeFile = audioMeta?.size && audioMeta.size > 150 * 1024 * 1024;
-        const blob = await getAudioBlob(meetingId, isLargeFile);
-        if (!blob) throw new Error('Áudio indisponível.');
-
-        const meta = getMeetingMeta(meetingId);
-        const sttSettings = getSttSettings();
-        const ataSettings = getAtaSettings();
-
-        // Validate both keys are configured (transcription + minutes).
-        if (!sttSettings.apiKey.trim()) {
-          throw new Error('API Key de transcrição não configurada em Configurações › Artificial Intelligence.');
-        }
-        if (!ataSettings.apiKey.trim()) {
+        if (!ataCfg.apiKey || !ataCfg.apiKey.trim()) {
           throw new Error('API Key da ata não configurada em Configurações › Artificial Intelligence.');
         }
 
-        // Transcription provider (also used by the backend large-file path).
-        const providerSettings = {
-          provider: meta.provider || sttSettings.provider,
-          apiKey: sttSettings.apiKey,
-          model: meta.model || sttSettings.model || '',
-          language: meta.language || sttSettings.language || 'auto',
-          temperature: sttSettings.temperature,
-          baseUrl: sttSettings.baseUrl || '',
-        };
+        const parts = await getAudioBlobs(meetingId);
+        if (!parts.length) throw new Error('Áudio indisponível no dispositivo.');
 
-        try {
-          await updateMeeting(meetingId, { status: 'processing', error: null });
-          meeting.status = 'processing';
-          meeting.error = null;
-          paint(meeting);
-        } catch (e) {
-          console.error('Paint error:', e);
-        }
+        await apply({ status: 'processing', error: null });
+        meeting.transcription = [];
+        paint(meeting);
 
-        const mimeType = audioMeta?.mimeType || 'audio/webm';
+        const full = [];
+        let offsetSec = 0;
+        let failed = 0;
+        const errs = [];
 
-        // Route based on file size: device <150MB, backend >150MB
-        let transcription, minutes;
-
-        if (isLargeFile) {
-          // Use backend for large files
+        for (const part of parts) {
           try {
-            const result = await processAudioBackend(blob, mimeType, providerSettings);
-            transcription = result.transcription;
-            minutes = result.minutes;
-            if (result.error) throw new Error(result.error);
+            const segs = await transcribe(part.blob, part.mimeType, sttCfg);
+            full.push(...shiftTranscript(segs, offsetSec));
           } catch (e) {
-            throw new Error(`Backend: ${e.message}`);
+            failed++;
+            errs.push(`bloco ${part.index}: ${String(e?.message || e).slice(0, 80)}`);
+          } finally {
+            let dur = await audioDurationSec(part.blob);
+            if (!dur || !Number.isFinite(dur)) dur = SEGMENT_SECONDS;
+            offsetSec += dur;
           }
-        } else {
-          // Use device for small files: transcribe with STT provider, minutes with Ata provider.
-          transcription = await transcribe(blob, mimeType, providerSettings);
-          minutes = await generateMinutes(transcription, ataSettings);
+          // Persist + show progress live as each block finishes.
+          await apply({ status: 'processing', transcription: full.slice() });
+          paint(meeting);
         }
 
+        if (!full.length) {
+          await apply({ status: 'failed', error: (errs.length ? errs.join(' | ') : 'Nenhum áudio transcrito.').slice(0, 200) });
+          paint(meeting);
+          return;
+        }
+
+        let minutes = null;
         try {
-          await updateMeeting(meetingId, { status: 'completed', transcription, minutes, error: null });
-          meeting.status = 'completed';
-          meeting.transcription = transcription;
-          meeting.minutes = minutes;
-          meeting.error = null;
+          minutes = await generateMinutes(full, ataCfg);
+        } catch (minErr) {
+          await apply({ status: 'completed', transcription: full, minutes: null, error: `Ata falhou: ${minErr.message}`.slice(0, 200) });
+          paint(meeting);
+          return;
+        }
+
+        const partialErr = failed ? `${failed} bloco(s) falharam: ${errs.join(' | ')}`.slice(0, 300) : null;
+        await apply({ status: 'completed', transcription: full, minutes, error: partialErr });
+        paint(meeting);
+      } catch (e) {
+        await apply({ status: 'failed', error: String(e?.message || e || 'Erro desconhecido').slice(0, 200) });
+        try { paint(meeting); } catch (paintErr) { console.error('Paint error on failure:', paintErr); }
+      } finally {
+        busy = false;
+      }
+    };
+
+    // "Tentar Novamente" (failed state) and "Iniciar transcrição" (stuck state).
+    const retryBtn = root.querySelector('#retry-btn');
+    if (retryBtn) {
+      if (busy) retryBtn.disabled = true;
+      retryBtn.addEventListener('click', () => runTranscription(retryBtn));
+    }
+
+    const startBtn = root.querySelector('#start-btn');
+    if (startBtn) {
+      if (busy) startBtn.disabled = true;
+      startBtn.addEventListener('click', () => runTranscription(startBtn));
+    }
+
+    // "Parar processamento": break out of a stuck in-progress state. The saved
+    // audio is kept, so the user can start transcription again.
+    const stopBtn = root.querySelector('#stop-btn');
+    if (stopBtn) {
+      if (busy) stopBtn.disabled = true;
+      stopBtn.addEventListener('click', async () => {
+        const ok = window.confirm('Parar o processamento? A reunião será marcada como falha. O áudio salvo é mantido — você pode iniciar a transcrição novamente.');
+        if (!ok) return;
+        try {
+          await updateMeeting(meetingId, { status: 'failed', error: 'Processamento interrompido pelo usuário.' });
+          meeting.status = 'failed';
+          meeting.error = 'Processamento interrompido pelo usuário.';
           paint(meeting);
         } catch (e) {
-          console.error('Paint error on success:', e);
+          window.alert(`Falha ao parar: ${e.message}`);
         }
-      } catch (e) {
-        const errorMsg = String(e?.message || e || 'Erro desconhecido').slice(0, 200);
-        try {
-          await updateMeeting(meetingId, { status: 'failed', error: errorMsg });
-        } catch (_) { /* noop */ }
-        meeting.status = 'failed';
-        meeting.error = errorMsg;
-        try {
-          paint(meeting);
-        } catch (paintErr) {
-          console.error('Paint error on failure:', paintErr);
-        }
-      } finally {
-        retryBtn.disabled = false;
-      }
-    });
+      });
+    }
 
     // --- audio + PDF actions ---
     const actionMsg = root.querySelector('#action-msg');
@@ -559,25 +556,41 @@ export async function render(root, params) {
       }
     });
 
-    root.querySelector('#export-audio')?.addEventListener('click', async () => {
+    // Export the raw audio through the real delivery path: on Android this opens
+    // the native Share/"salvar" sheet (Files, Drive, WhatsApp, ...); on web it
+    // uses the Web Share API or a normal download. A plain <a download> did not
+    // produce a save dialog inside the Android WebView.
+    const exportAudioBtn = root.querySelector('#export-audio');
+    exportAudioBtn?.addEventListener('click', async () => {
+      exportAudioBtn.disabled = true;
       try {
-        const srcs = await getPlayableSrcs(meetingId);
-        if (!srcs.length) { showActionMsg('Áudio indisponível.', false); return; }
-        const audioMeta = getAudioMeta(meetingId);
-        const ext = (audioMeta?.mimeType || 'audio/mp4').includes('webm') ? 'webm' : 'm4a';
-        srcs.forEach((src, i) => {
-          const link = document.createElement('a');
-          link.href = src;
-          link.download = srcs.length > 1
-            ? `audio_${meetingId}_bloco${i + 1}.${ext}`
-            : (audioMeta?.filename || `audio_${meetingId}.${ext}`);
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
-        });
-        showActionMsg(srcs.length > 1 ? `${srcs.length} blocos exportados.` : 'Áudio exportado.', true);
+        showActionMsg('Preparando áudio...');
+        const parts = await getAudioBlobs(meetingId);
+        if (!parts.length) { showActionMsg('Áudio indisponível.', false); return; }
+
+        const multi = parts.length > 1;
+        let anyShared = false;
+        for (let i = 0; i < parts.length; i++) {
+          const { blob, mimeType, filename } = parts[i];
+          const ext = extFromMime(mimeType);
+          const name = multi
+            ? `${safeTitle(m.title)}_bloco${i + 1}.${ext}`
+            : (filename && /\.[a-z0-9]+$/i.test(filename) ? filename : `${safeTitle(m.title)}.${ext}`);
+          // Deliver one block at a time; on native each Share sheet resolves
+          // when the user finishes/dismisses it, so the next one follows.
+          const { shared } = await deliver({ blob, filename: name, mime: mimeType, share: true });
+          anyShared = anyShared || shared;
+        }
+        showActionMsg(
+          anyShared
+            ? 'Áudio compartilhado / salvo.'
+            : (multi ? `${parts.length} blocos exportados.` : 'Áudio exportado.'),
+          true,
+        );
       } catch (e) {
         showActionMsg(`Falha ao exportar: ${e.message}`, false);
+      } finally {
+        exportAudioBtn.disabled = false;
       }
     });
 
@@ -668,6 +681,7 @@ export async function render(root, params) {
       while (alive && IN_PROGRESS.has(meeting.status)) {
         await new Promise((r) => setTimeout(r, 3000));
         if (!alive) return;
+        if (busy) continue; // an in-view transcription is driving the UI; don't fight it
         try {
           meeting = await getMeeting(meetingId);
           paint(meeting);
